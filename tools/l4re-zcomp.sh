@@ -21,7 +21,10 @@ case "$selected_case" in
     bypass-dynamic) image_entry=zcomp_bypass_dynamic ;;
     busybox) image_entry=zcomp_busybox ;;
     sqlite) image_entry=zcomp_sqlite ;;
-    *) fail 'L4RE_CASE must be all, dynamic, bypass-dynamic, busybox, or sqlite.' ;;
+    shell) image_entry=zcomp_shell ;;
+    dash) image_entry=zcomp_dash ;;
+    exec) image_entry=zcomp_exec ;;
+    *) fail 'L4RE_CASE must be all, dynamic, bypass-dynamic, busybox, sqlite, shell, dash, or exec.' ;;
 esac
 [[ -x "$kernel_dir/fiasco" && -f "$l4re_dir/Makefile" ]] || fail 'Build Fiasco and L4Re first: make l4re-build'
 mkdir -p "$work_dir" "$lab_dir/logs"
@@ -31,8 +34,9 @@ fi
 make -C "$port_dir" "L4DIR=$source_dir" "O=$l4re_dir" "ZCOMP_DIR=$project_dir" -j"$jobs"
 cp "$project_dir/tests/l4re/files/"{public,secret}.txt "$work_dir/"
 
-if [[ "$selected_case" == busybox ]]; then
+if [[ "$selected_case" == busybox || "$selected_case" == shell || "$selected_case" == dash ]]; then
     bash "$project_dir/tools/l4re-busybox.sh" "$work_dir"
+    if [[ "$selected_case" == dash ]]; then bash "$project_dir/tools/l4re-dash.sh" "$work_dir"; fi
 elif [[ "$selected_case" == sqlite ]]; then
     bash "$project_dir/tools/l4re-sqlite.sh" "$work_dir"
 else
@@ -40,6 +44,12 @@ else
     musl_loader=${L4RE_MUSL_LOADER:-/lib/ld-musl-x86_64.so.1}
     [[ -f "$musl_loader" ]] || fail 'Set L4RE_MUSL_LOADER to the musl interpreter.'
     cp "$musl_loader" "$work_dir/ld-musl-x86_64.so.1"
+    if [[ "$selected_case" == exec ]]; then
+        musl-gcc -static -no-pie -O2 -Wall -Wextra -Werror -mno-red-zone \
+            -o "$work_dir/exec-probe" "$project_dir/tests/l4re/exec-linux.c"
+        (cd "$project_dir/tests/l4re/files" && timeout 20s env -i "$work_dir/exec-probe" native) \
+            > "$work_dir/ex-ok.native.out"
+    fi
     if [[ "$selected_case" == all ]]; then
         cc -static -no-pie -nostdlib -O2 -Wall -Wextra -Werror -fno-pie -fno-builtin \
             -fno-stack-protector -fcf-protection=none -mno-red-zone -mgeneral-regs-only \
@@ -102,9 +112,26 @@ make -C "$l4re_dir" "E=$image_entry" elfimage "MODULES_LIST=$port_dir/modules.li
 command=(/usr/bin/qemu-system-x86_64 -kernel "$l4re_dir/images/l4re_$image_entry.elf"
     -machine q35 "${accelerator[@]}" -m 512 -smp 1 -display none
     -serial stdio -monitor none -nic none -no-reboot)
+if [[ "$selected_case" == shell || "$selected_case" == dash ]]; then
+    command=(/usr/bin/qemu-system-x86_64 -kernel "$l4re_dir/images/l4re_$image_entry.elf"
+        -machine q35 "${accelerator[@]}" -m 512 -smp 1 -display none
+        -chardev stdio,id=zcomp_console,signal=off,mux=on -serial chardev:zcomp_console
+        -monitor none -nic none -no-reboot)
+fi
 if [[ "$mode" == run ]]; then
-    printf 'Starting zcomp-run. Press Ctrl+C to exit.\n'
+    if [[ "$selected_case" == shell || "$selected_case" == dash ]]; then
+        printf 'Starting zcomp-run. Ctrl+C/Ctrl+Z control the guest job; Ctrl+A, then x exits QEMU.\n'
+        exec python3 "$project_dir/tools/l4re-console.py" "${command[@]}"
+    fi
+    printf 'Starting zcomp-run. Press Ctrl+C to exit QEMU.\n'
     exec "${command[@]}"
+fi
+if [[ "$selected_case" == shell || "$selected_case" == dash ]]; then
+    guest_shell=busybox
+    if [[ "$selected_case" == dash ]]; then guest_shell=dash; fi
+    exec python3 "$project_dir/tests/l4re/shell.py" "$lab_dir/logs/zcomp-$selected_case-${L4RE_ACCEL:-kvm}.log" \
+        --shell "$guest_shell" \
+        --timeout "${L4RE_CHECK_TIMEOUT:-90}" -- "${command[@]}"
 fi
 python3 "$project_dir/tests/l4re/check.py" "$selected_case" "$work_dir" \
     "$lab_dir/logs/zcomp-$selected_case-${L4RE_ACCEL:-kvm}.log" \

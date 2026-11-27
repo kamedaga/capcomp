@@ -18,39 +18,40 @@ L4::Cap<L4Re::Mem_alloc> memory;
 L4Re::Util::Unique_cap<L4Re::Dataspace> reusable;
 pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 
-void fs_pair(uint64_t n)
+void fs_pair(uint64_t iterations)
 {
-    for (uint64_t i = 0; i < n; ++i) {
+    for (uint64_t i = 0; i < iterations; ++i) {
         bench_require(fiasco_amd64_set_fs(L4_INVALID_CAP, native_fs, l4_utcb()) == 0, "native FS set");
         bench_require(fiasco_amd64_set_fs(L4_INVALID_CAP, native_fs, l4_utcb()) == 0, "native FS restore");
     }
 }
-void mutex_pair(uint64_t n)
+void mutex_pair(uint64_t iterations)
 {
-    for (uint64_t i = 0; i < n; ++i) {
+    for (uint64_t i = 0; i < iterations; ++i) {
         bench_require(pthread_mutex_lock(&mutex) == 0, "native mutex lock");
         bench_require(pthread_mutex_unlock(&mutex) == 0, "native mutex unlock");
     }
 }
-void fx_pair(uint64_t n)
+void fx_pair(uint64_t iterations)
 {
     alignas(16) unsigned char state[512]{};
-    for (uint64_t i = 0; i < n; ++i)
+    for (uint64_t i = 0; i < iterations; ++i)
         // 同じ状態を連続して復元するため、compilerのXMM値を途中で変更しない。
         __asm__ volatile("fxsave64 %0; fxrstor64 %0" : "+m"(state) :: "memory");
 }
-void ds_info(uint64_t n)
+void ds_info(uint64_t iterations)
 {
     L4Re::Dataspace::Stats stats{};
-    for (uint64_t i = 0; i < n; ++i) bench_require(file->info(&stats) == 0, "native dataspace info");
+    for (uint64_t i = 0; i < iterations; ++i)
+        bench_require(file->info(&stats) == 0, "native dataspace info");
     bench_require(stats.size >= 8, "native file size");
     bench_sink = stats.size;
 }
-void query_drop(uint64_t n)
+void query_drop(uint64_t iterations)
 {
     auto cap = L4Re::Util::cap_alloc.alloc<L4Re::Dataspace>();
     bench_require(cap.is_valid(), "native cap slot");
-    for (uint64_t i = 0; i < n; ++i) {
+    for (uint64_t i = 0; i < iterations; ++i) {
         bench_require(files->query("public.txt", cap, 0) == 0, "native namespace query");
         // 受領capだけを外し、公開元のDataspaceやnamespaceを取り消さない。
         bench_require(l4_error(L4Re::Env::env()->task()->unmap(cap.fpage(), L4_FP_ALL_SPACES)) == 0,
@@ -58,10 +59,10 @@ void query_drop(uint64_t n)
     }
     L4Re::Util::cap_alloc.free(cap);
 }
-void alloc_map_unmap(uint64_t n)
+void alloc_map_unmap(uint64_t iterations)
 {
     auto env = L4Re::Env::env();
-    for (uint64_t i = 0; i < n; ++i) {
+    for (uint64_t i = 0; i < iterations; ++i) {
         auto cap = L4Re::Util::cap_alloc.alloc<L4Re::Dataspace>();
         bench_require(cap.is_valid() && memory->alloc(4096, cap) == 0
                       && cap->allocate(0, 4096) == 0, "native memory allocation");
@@ -78,10 +79,10 @@ void alloc_map_unmap(uint64_t n)
     }
 }
 
-void reuse_map_unmap(uint64_t n)
+void reuse_map_unmap(uint64_t iterations)
 {
     auto env = L4Re::Env::env();
-    for (uint64_t i = 0; i < n; ++i) {
+    for (uint64_t i = 0; i < iterations; ++i) {
         unsigned char *mapped = nullptr;
         bench_require(env->rm()->attach(&mapped, 4096,
             L4Re::Rm::F::Search_addr | L4Re::Rm::F::RW | L4Re::Rm::F::No_eager_map,
@@ -109,31 +110,46 @@ void profile_memory()
         for (uint64_t i = 0; i < Iterations; ++i) {
             uint64_t ticks = bench_tsc();
             auto cap = L4Re::Util::cap_alloc.alloc<L4Re::Dataspace>();
-            uint64_t next = bench_tsc(); totals[0] += next - ticks; ticks = next;
+            uint64_t next = bench_tsc();
+            totals[0] += next - ticks;
+            ticks = next;
             bench_require(cap.is_valid(), "profile capability slot");
             long result = memory->alloc(4096, cap);
-            next = bench_tsc(); totals[1] += next - ticks; ticks = next;
+            next = bench_tsc();
+            totals[1] += next - ticks;
+            ticks = next;
             bench_require(result == 0, "profile dataspace creation");
             result = cap->allocate(0, 4096);
-            next = bench_tsc(); totals[2] += next - ticks; ticks = next;
+            next = bench_tsc();
+            totals[2] += next - ticks;
+            ticks = next;
             bench_require(result == 0, "profile physical allocation");
             unsigned char *mapped = nullptr;
             result = env->rm()->attach(&mapped, 4096,
                 L4Re::Rm::F::Search_addr | L4Re::Rm::F::RW | L4Re::Rm::F::No_eager_map,
                 L4::Ipc::make_cap(cap, L4_CAP_FPAGE_RW));
-            next = bench_tsc(); totals[3] += next - ticks; ticks = next;
+            next = bench_tsc();
+            totals[3] += next - ticks;
+            ticks = next;
             bench_require(result == 0, "profile region attach");
             uintptr_t start = reinterpret_cast<uintptr_t>(mapped);
             result = cap->map_region(0, L4Re::Dataspace::F::RW, start, start + 4096);
-            next = bench_tsc(); totals[4] += next - ticks; ticks = next;
+            next = bench_tsc();
+            totals[4] += next - ticks;
+            ticks = next;
             bench_require(result == 0, "profile dataspace map");
             *static_cast<volatile unsigned char *>(mapped) = 42;
-            next = bench_tsc(); totals[5] += next - ticks; ticks = next;
+            next = bench_tsc();
+            totals[5] += next - ticks;
+            ticks = next;
             result = env->rm()->detach(mapped, nullptr);
-            next = bench_tsc(); totals[6] += next - ticks; ticks = next;
+            next = bench_tsc();
+            totals[6] += next - ticks;
+            ticks = next;
             bench_require(result >= 0, "profile region detach");
             L4Re::Util::cap_alloc.free(cap, L4Re::This_task, L4_FP_ALL_SPACES);
-            next = bench_tsc(); totals[7] += next - ticks;
+            next = bench_tsc();
+            totals[7] += next - ticks;
         }
         for (unsigned stage = 0; stage < Stages; ++stage)
             bench_record_ticks(names[stage], sample, Iterations, totals[stage]);

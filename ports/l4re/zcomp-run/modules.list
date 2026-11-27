@@ -1,5 +1,6 @@
 modaddr 0x01100000
-default-kernel fiasco -serial_esc
+# serialのみを使うQEMUでは、非表示のVGAへの出力とスクロールを止める。
+default-kernel fiasco -serial_esc -noscreen
 default-bootstrap bootstrap
 
 entry zcomp
@@ -65,3 +66,33 @@ module libncursesw.so.6
 module sqlite-query.sql
 module sqlite-memory.sql
 module sample.db
+
+entry zcomp_shell
+roottask moe rom/zcomp.cfg shell
+module l4re
+module ned
+module zcomp.cfg
+module zcomp-run
+module busybox
+module busybox-musl
+module public.txt
+
+entry zcomp_exec
+roottask moe rom/zcomp.cfg exec
+module l4re
+module ned
+module zcomp.cfg
+module zcomp-run
+module exec-probe
+module public.txt
+
+entry zcomp_dash
+roottask moe rom/zcomp.cfg dash
+module l4re
+module ned
+module zcomp.cfg
+module zcomp-run
+module dash-linux
+module busybox
+module busybox-musl
+module public.txt

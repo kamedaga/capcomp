@@ -1,15 +1,85 @@
 #include "lifecycle.h"
+#include "control.h"
+#include "identity.h"
 #include <cerrno>
 #include <cstring>
 
 namespace Zcomp {
 namespace {
-constexpr uint64_t Chld = uint64_t(1) << 16;
-constexpr uint64_t Unmaskable = (uint64_t(1) << 8) | (uint64_t(1) << 18);
-struct Guest_stack { uint64_t pointer; int32_t flags, padding; uint64_t size; };
-struct Guest_mcontext { uint64_t registers[23], fpregs, reserved[8]; };
+enum Signal_number : unsigned {
+    Signal_kill = 9,
+    Signal_child = 17,
+    Signal_continue = 18,
+    Signal_stop = 19,
+    Signal_terminal_write = 22,
+    Signal_urgent = 23,
+    Signal_window_change = 28,
+};
+constexpr unsigned Max_signal = 64;
+constexpr uintptr_t Ignore_handler = 1;
+constexpr uint64_t No_child_stop = 1;
+constexpr uint64_t No_child_wait = 2;
+constexpr uint64_t Signal_info = 4;
+constexpr uint64_t Restorer = 0x04000000;
+constexpr uint64_t Restart = 0x10000000;
+constexpr uint64_t No_defer = 0x40000000;
+constexpr uint64_t Reset_handler = 0x80000000;
+constexpr uint64_t Supported_action_flags = No_child_stop | No_child_wait | Signal_info
+    | Restorer | Restart | No_defer | Reset_handler;
+constexpr uint64_t Signal_set_size = sizeof(uint64_t);
+constexpr int64_t Nanoseconds_per_second = 1000000000;
+constexpr size_t Fx_state_size = 512;
+constexpr size_t Red_zone_size = 128;
+constexpr unsigned Stack_pointer_register = 15;
+constexpr unsigned Instruction_pointer_register = 16;
+constexpr uint64_t Direction_flag = 0x400;
+constexpr int32_t Alternate_stack_disabled = 2;
+
+enum Signal_syscall : uint64_t {
+    Set_action = 13,
+    Set_mask = 14,
+    Pause = 34,
+    Pending = 127,
+    Timed_wait = 128,
+    Suspend = 130,
+};
+
+constexpr uint64_t signal_bit(unsigned signal)
+{
+    return uint64_t(1) << (signal - 1);
+}
+constexpr uint64_t Unmaskable = signal_bit(Signal_kill) | signal_bit(Signal_stop);
+
+bool ignored_by_default(unsigned signal)
+{
+    return signal == Signal_child || signal == Signal_continue
+        || signal == Signal_urgent || signal == Signal_window_change;
+}
+
+Child_info signal_info(Process_state const &process, unsigned signal)
+{
+    if (signal == Signal_child)
+        return process.child_info;
+    Child_info info{};
+    info.signo = signal;
+    info.pid = process.pid;
+    info.uid = Guest_uid;
+    return info;
+}
+struct Guest_stack {
+    uint64_t pointer;
+    int32_t flags;
+    int32_t padding;
+    uint64_t size;
+};
+struct Guest_mcontext {
+    uint64_t registers[23];
+    uint64_t fpregs;
+    uint64_t reserved[8];
+};
 struct Guest_ucontext {
-    uint64_t flags, link;
+    uint64_t flags;
+    uint64_t link;
     Guest_stack stack;
     Guest_mcontext machine;
     uint64_t mask[16];
@@ -19,7 +89,7 @@ struct Signal_frame {
     Guest_ucontext context;
     Child_info info;
     // frame基点が8 mod 16なので、FXSAVEの内容はコピーで出し入れする。
-    unsigned char fx[512];
+    unsigned char fx[Fx_state_size];
 };
 static_assert(offsetof(Guest_ucontext, machine) == 40 && offsetof(Guest_ucontext, mask) == 296,
               "Linux amd64のucontext配置と一致する必要があります。");
@@ -32,126 +102,281 @@ void save_registers(Registers const &r, uint64_t *g, uintptr_t rsp, uintptr_t ri
 }
 void load_registers(uint64_t const *g, Registers &r)
 {
-    r.r8=g[0]; r.r9=g[1]; r.r10=g[2]; r.r11=g[3]; r.r12=g[4]; r.r13=g[5]; r.r14=g[6]; r.r15=g[7];
-    r.rdi=g[8]; r.rsi=g[9]; r.rbp=g[10]; r.rbx=g[11]; r.rdx=g[12]; r.rax=g[13]; r.rcx=g[14]; r.flags=g[17];
+    r.r8 = g[0];
+    r.r9 = g[1];
+    r.r10 = g[2];
+    r.r11 = g[3];
+    r.r12 = g[4];
+    r.r13 = g[5];
+    r.r14 = g[6];
+    r.r15 = g[7];
+    r.rdi = g[8];
+    r.rsi = g[9];
+    r.rbp = g[10];
+    r.rbx = g[11];
+    r.rdx = g[12];
+    r.rax = g[13];
+    r.rcx = g[14];
+    r.flags = g[17];
 }
 }
 
-bool signal_ready(Thread_state const &thread)
+unsigned ready_signal(Thread_state const &thread)
 {
-    return (thread.process->pending_signals & ~thread.signal_mask & Chld)
-        && thread.process->signal_actions->entries[17].handler > 1;
+    uint64_t pending = (thread.process->pending_signals | thread.pending_signals) & (~thread.signal_mask | Unmaskable);
+    if (pending & signal_bit(Signal_kill))
+        return Signal_kill;
+    for (unsigned signal = 1; signal <= Max_signal; ++signal) {
+        if (!(pending & signal_bit(signal)))
+            continue;
+        auto handler = thread.process->signal_actions->entries[signal].handler;
+        if (handler == Ignore_handler || (!handler && ignored_by_default(signal)))
+            continue;
+        return signal;
+    }
+    return 0;
+}
+
+bool signal_ready(Thread_state const &thread) { return ready_signal(thread); }
+
+namespace {
+long set_action(Thread_state &thread, Registers const &r)
+{
+    auto &process = *thread.process;
+    auto &space = *process.address_space;
+    if (!r.rdi || r.rdi > Max_signal || r.rdi == Signal_kill || r.rdi == Signal_stop || r.r10 != Signal_set_size)
+        return -EINVAL;
+    if (r.rdx && !space.writable(r.rdx, sizeof(Signal_action)))
+        return -EFAULT;
+    Signal_action next{};
+    if (r.rsi) {
+        if (!space.readable(r.rsi, sizeof(next)))
+            return -EFAULT;
+        std::memcpy(&next, reinterpret_cast<void const *>(r.rsi), sizeof(next));
+        if (next.flags & ~Supported_action_flags)
+            return -EOPNOTSUPP;
+    }
+    auto &action = process.signal_actions->entries[r.rdi];
+    if (r.rdx)
+        std::memcpy(reinterpret_cast<void *>(r.rdx), &action, sizeof(action));
+    if (r.rsi) {
+        action = next;
+        if (next.handler == Ignore_handler) {
+            uint64_t bit = signal_bit(r.rdi);
+            process.pending_signals &= ~bit;
+            for (auto current : process.threads)
+                current->pending_signals &= ~bit;
+        }
+    }
+    return 0;
+}
+
+long set_mask(Thread_state &thread, Registers const &r)
+{
+    auto &process = *thread.process;
+    auto &space = *process.address_space;
+    if (r.r10 != Signal_set_size)
+        return -EINVAL;
+    if (r.rdx && !space.writable(r.rdx, 8))
+        return -EFAULT;
+    uint64_t mask = 0;
+    if (r.rsi) {
+        if (!space.readable(r.rsi, 8))
+            return -EFAULT;
+        if (r.rdi > 2)
+            return -EINVAL;
+        std::memcpy(&mask, reinterpret_cast<void const *>(r.rsi), 8);
+    }
+    if (r.rdx)
+        std::memcpy(reinterpret_cast<void *>(r.rdx), &thread.signal_mask, Signal_set_size);
+    if (r.rsi) {
+        if (r.rdi == 0)
+            thread.signal_mask |= mask;
+        else if (r.rdi == 1)
+            thread.signal_mask &= ~mask;
+        else
+            thread.signal_mask = mask;
+        thread.signal_mask &= ~Unmaskable;
+    }
+    return 0;
+}
+
+long pending_signals(Thread_state &thread, Registers const &r)
+{
+    auto &process = *thread.process;
+    auto &space = *process.address_space;
+    if (r.rsi != Signal_set_size)
+        return -EINVAL;
+    if (!space.writable(r.rdi, 8))
+        return -EFAULT;
+    uint64_t pending = (process.pending_signals | thread.pending_signals) & thread.signal_mask;
+    std::memcpy(reinterpret_cast<void *>(r.rdi), &pending, 8);
+    return 0;
+}
+
+long suspend_signal(Thread_state &thread, Registers const &r)
+{
+    auto &process = *thread.process;
+    auto &space = *process.address_space;
+    uint64_t old_mask = thread.signal_mask;
+    if (r.rax == Suspend) {
+        if (r.rsi != Signal_set_size)
+            return -EINVAL;
+        if (!space.readable(r.rdi, 8))
+            return -EFAULT;
+        std::memcpy(&thread.signal_mask, reinterpret_cast<void const *>(r.rdi), 8);
+        thread.signal_mask &= ~Unmaskable;
+    }
+    while (!signal_ready(thread) && !process.group_exiting)
+        runtime_wait();
+    if (r.rax == Suspend) {
+        // handlerは一時maskで実行し、sigreturnではsigsuspend前のmaskへ戻す。
+        thread.saved_signal_mask = old_mask;
+        thread.restore_signal_mask = true;
+    }
+    return -EINTR;
+}
+
+long wait_signal(Thread_state &thread, Registers const &r)
+{
+    auto &process = *thread.process;
+    auto &space = *process.address_space;
+    if (r.r10 != Signal_set_size)
+        return -EINVAL;
+    if (!space.readable(r.rdi, 8) || (r.rsi && !space.writable(r.rsi, sizeof(Child_info))))
+        return -EFAULT;
+    uint64_t set;
+    std::memcpy(&set, reinterpret_cast<void const *>(r.rdi), 8);
+    set &= ~Unmaskable;
+    timespec deadline{};
+    if (r.rdx) {
+        struct Time {
+            int64_t seconds;
+            int64_t nanoseconds;
+        } time;
+        if (!space.readable(r.rdx, sizeof(time)))
+            return -EFAULT;
+        std::memcpy(&time, reinterpret_cast<void const *>(r.rdx), sizeof(time));
+        if (time.seconds < 0 || time.nanoseconds < 0 || time.nanoseconds >= Nanoseconds_per_second)
+            return -EINVAL;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        if (time.seconds > INT64_MAX - deadline.tv_sec - 1)
+            return -EINVAL;
+        deadline.tv_sec += time.seconds;
+        deadline.tv_nsec += time.nanoseconds;
+        if (deadline.tv_nsec >= Nanoseconds_per_second) {
+            ++deadline.tv_sec;
+            deadline.tv_nsec -= Nanoseconds_per_second;
+        }
+    }
+    while (!((process.pending_signals | thread.pending_signals) & set)) {
+        if (process.group_exiting || signal_ready(thread))
+            return -EINTR;
+        if (r.rdx) {
+            if (runtime_wait_until(deadline) == ETIMEDOUT)
+                return -EAGAIN;
+        } else
+            runtime_wait();
+    }
+    unsigned signal = __builtin_ctzll((process.pending_signals | thread.pending_signals) & set) + 1;
+    Child_info info = signal_info(process, signal);
+    if (r.rsi)
+        std::memcpy(reinterpret_cast<void *>(r.rsi), &info, sizeof(info));
+    thread.pending_signals &= ~signal_bit(signal);
+    process.pending_signals &= ~signal_bit(signal);
+    return signal;
+}
 }
 
 long signal_call(Thread_state &thread, Registers const &r)
 {
-    auto &process = *thread.process;
-    auto &space = *process.address_space;
-    if (r.rax == 13) {
-        if (!r.rdi || r.rdi > 64 || r.rdi == 9 || r.rdi == 19 || r.r10 != 8) return -EINVAL;
-        if (r.rdx && !space.writable(r.rdx, sizeof(Signal_action))) return -EFAULT;
-        Signal_action next{};
-        if (r.rsi) {
-            if (!space.readable(r.rsi, sizeof(next))) return -EFAULT;
-            std::memcpy(&next, reinterpret_cast<void const *>(r.rsi), sizeof(next));
-            constexpr uint64_t Supported = 1 | 2 | 4 | 0x04000000 | 0x10000000 | 0x40000000 | 0x80000000;
-            if (next.flags & ~Supported) return -EOPNOTSUPP;
-        }
-        auto &action = process.signal_actions->entries[r.rdi];
-        if (r.rdx) std::memcpy(reinterpret_cast<void *>(r.rdx), &action, sizeof(action));
-        if (r.rsi) {
-            action = next;
-            if (r.rdi == 17 && next.handler == 1) process.pending_signals &= ~Chld;
-        }
-        return 0;
+    switch (r.rax) {
+    case Set_action:
+        return set_action(thread, r);
+    case Set_mask:
+        return set_mask(thread, r);
+    case Pending:
+        return pending_signals(thread, r);
+    case Pause:
+    case Suspend:
+        return suspend_signal(thread, r);
+    case Timed_wait:
+        return wait_signal(thread, r);
+    default:
+        return -ENOSYS;
     }
-    if (r.rax == 14) {
-        if (r.r10 != 8) return -EINVAL;
-        if (r.rdx && !space.writable(r.rdx, 8)) return -EFAULT;
-        uint64_t mask = 0;
-        if (r.rsi) {
-            if (!space.readable(r.rsi, 8)) return -EFAULT;
-            if (r.rdi > 2) return -EINVAL;
-            std::memcpy(&mask, reinterpret_cast<void const *>(r.rsi), 8);
-        }
-        if (r.rdx) std::memcpy(reinterpret_cast<void *>(r.rdx), &thread.signal_mask, 8);
-        if (r.rsi) {
-            if (r.rdi == 0) thread.signal_mask |= mask;
-            else if (r.rdi == 1) thread.signal_mask &= ~mask;
-            else thread.signal_mask = mask;
-            thread.signal_mask &= ~Unmaskable;
-        }
-        return 0;
-    }
-    if (r.rax == 127) {
-        if (r.rsi != 8) return -EINVAL;
-        if (!space.writable(r.rdi, 8)) return -EFAULT;
-        uint64_t pending = process.pending_signals & thread.signal_mask;
-        std::memcpy(reinterpret_cast<void *>(r.rdi), &pending, 8);
-        return 0;
-    }
-    if (r.rax == 128) {
-        if (r.r10 != 8) return -EINVAL;
-        if (!space.readable(r.rdi, 8) || (r.rsi && !space.writable(r.rsi, sizeof(Child_info)))) return -EFAULT;
-        uint64_t set;
-        std::memcpy(&set, reinterpret_cast<void const *>(r.rdi), 8);
-        if (set & ~Chld) return -EOPNOTSUPP;
-        timespec deadline{};
-        if (r.rdx) {
-            struct Time { int64_t seconds, nanoseconds; } time;
-            if (!space.readable(r.rdx, sizeof(time))) return -EFAULT;
-            std::memcpy(&time, reinterpret_cast<void const *>(r.rdx), sizeof(time));
-            if (time.seconds < 0 || time.nanoseconds < 0 || time.nanoseconds >= 1000000000) return -EINVAL;
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            if (time.seconds > INT64_MAX - deadline.tv_sec - 1) return -EINVAL;
-            deadline.tv_sec += time.seconds; deadline.tv_nsec += time.nanoseconds;
-            if (deadline.tv_nsec >= 1000000000) { ++deadline.tv_sec; deadline.tv_nsec -= 1000000000; }
-        }
-        while (!(process.pending_signals & set)) {
-            if (process.group_exiting || signal_ready(thread)) return -EINTR;
-            if (r.rdx) { if (runtime_wait_until(deadline) == ETIMEDOUT) return -EAGAIN; }
-            else runtime_wait();
-        }
-        if (r.rsi) std::memcpy(reinterpret_cast<void *>(r.rsi), &process.child_info, sizeof(Child_info));
-        process.pending_signals &= ~Chld;
-        return 17;
-    }
-    return -ENOSYS;
 }
 
 void deliver_signal(Thread_state &thread, Registers &r)
 {
     auto &process = *thread.process;
-    if (!(process.pending_signals & ~thread.signal_mask & Chld)) return;
-    auto action = process.signal_actions->entries[17];
-    process.pending_signals &= ~Chld;
-    if (action.handler <= 1) return;
+    // 無視するsignalを蓄積して高速経路を止め続けない。mask中の非無視signalは保持する。
+    for (unsigned signal = 1; signal <= Max_signal; ++signal) {
+        auto handler = process.signal_actions->entries[signal].handler;
+        if (handler == Ignore_handler || (!handler && ignored_by_default(signal))) {
+            process.pending_signals &= ~signal_bit(signal);
+            thread.pending_signals &= ~signal_bit(signal);
+        }
+    }
+    unsigned signal = ready_signal(thread);
+    if (!signal)
+        return;
+    uint64_t bit = signal_bit(signal);
+    auto action = process.signal_actions->entries[signal];
+    thread.pending_signals &= ~bit;
+    process.pending_signals &= ~bit;
+    if (action.handler == Ignore_handler)
+        return;
+    if (!action.handler) {
+        if (signal >= Signal_stop && signal <= Signal_terminal_write) {
+            process.stopped = true;
+            process.stop_signal = signal;
+            control_checkpoint(thread);
+        } else {
+            process.termination_signal = signal;
+            exit_thread(thread, 0, true);
+        }
+        return;
+    }
     auto &execution = thread.execution;
-    uintptr_t original_rsp = execution.guest_rsp + 8;
-    uintptr_t original_rip = *reinterpret_cast<uint64_t const *>(execution.guest_rsp);
-    if (original_rsp < sizeof(Signal_frame) + 160) fail("Guest signal stack underflow");
-    uintptr_t address = ((original_rsp - 128 - sizeof(Signal_frame)) & ~uintptr_t(15)) - 8;
+    bool asynchronous = execution.anchor[7];
+    uintptr_t original_rsp = execution.guest_rsp + (asynchronous ? 0 : 8);
+    uintptr_t original_rip = asynchronous ? execution.anchor[6] : *reinterpret_cast<uint64_t const *>(execution.guest_rsp);
+    if (original_rsp < sizeof(Signal_frame) + 160)
+        fail("Guest signal stack underflow");
+    uintptr_t address = ((original_rsp - Red_zone_size - sizeof(Signal_frame)) & ~uintptr_t(15)) - 8;
     if (!process.address_space->writable(address - 8, sizeof(Signal_frame) + 8)
         || !process.address_space->accessible(action.handler, 1, PF_X)
-        || !process.address_space->accessible(action.restorer, 1, PF_X)) fail("Invalid guest signal frame");
+        || !process.address_space->accessible(action.restorer, 1, PF_X))
+        fail("Invalid guest signal frame");
     Signal_frame frame{};
-    frame.context.stack.flags = 2;
+    frame.context.stack.flags = Alternate_stack_disabled;
     frame.restorer = action.restorer;
-    frame.info = process.child_info;
-    frame.context.mask[0] = thread.signal_mask;
+    frame.info = signal_info(process, signal);
+    frame.context.mask[0] = thread.restore_signal_mask ? thread.saved_signal_mask : thread.signal_mask;
+    thread.restore_signal_mask = false;
     save_registers(r, frame.context.machine.registers, original_rsp, original_rip);
     frame.context.machine.fpregs = address + offsetof(Signal_frame, fx);
-    std::memcpy(frame.fx, reinterpret_cast<unsigned char const *>(&r) - 512, 512);
+    std::memcpy(frame.fx, reinterpret_cast<unsigned char const *>(&r) - Fx_state_size, Fx_state_size);
     std::memcpy(reinterpret_cast<void *>(address), &frame, sizeof(frame));
     thread.signal_frames.push_back(address);
     thread.signal_mask |= action.mask;
-    if (!(action.flags & 0x40000000)) thread.signal_mask |= Chld;
-    if (action.flags & 0x80000000) process.signal_actions->entries[17] = {};
-    r.rdi = 17; r.rsi = address + offsetof(Signal_frame, info);
-    r.rdx = address + offsetof(Signal_frame, context); r.rax = 0;
-    r.flags &= ~uint64_t(0x400);
-    execution.guest_rsp = address - 8;
-    std::memcpy(reinterpret_cast<void *>(execution.guest_rsp), &action.handler, 8);
+    if (!(action.flags & No_defer))
+        thread.signal_mask |= bit;
+    if (action.flags & Reset_handler)
+        process.signal_actions->entries[signal] = {};
+    r.rdi = signal;
+    r.rsi = address + offsetof(Signal_frame, info);
+    r.rdx = address + offsetof(Signal_frame, context);
+    r.rax = 0;
+    r.flags &= ~Direction_flag;
+    if (asynchronous) {
+        execution.guest_rsp = address;
+        execution.anchor[6] = action.handler;
+    } else {
+        execution.guest_rsp = address - 8;
+        std::memcpy(reinterpret_cast<void *>(execution.guest_rsp), &action.handler, 8);
+    }
 }
 
 long restore_signal(Thread_state &thread, Registers &r)
@@ -159,20 +384,24 @@ long restore_signal(Thread_state &thread, Registers &r)
     uintptr_t address = thread.execution.guest_rsp;
     auto &space = *thread.process->address_space;
     if (thread.signal_frames.empty() || thread.signal_frames.back() != address
-        || !space.readable(address, sizeof(Signal_frame))) return -EFAULT;
+        || !space.readable(address, sizeof(Signal_frame)))
+        return -EFAULT;
     Signal_frame frame;
     std::memcpy(&frame, reinterpret_cast<void const *>(address), sizeof(frame));
     auto g = frame.context.machine.registers;
-    if (g[15] < 8 || !space.writable(g[15] - 8, 8) || !space.accessible(g[16], 1, PF_X)) return -EFAULT;
+    if (g[Stack_pointer_register] >= User_address_end || !space.accessible(g[Instruction_pointer_register], 1, PF_X))
+        return -EFAULT;
     uint32_t mxcsr;
     std::memcpy(&mxcsr, frame.fx + 24, 4);
-    if (mxcsr & ~uint32_t(0xffff)) return -EINVAL;
+    if (mxcsr & ~uint32_t(0xffff))
+        return -EINVAL;
     load_registers(g, r);
-    thread.execution.guest_rsp = g[15] - 8;
-    std::memcpy(reinterpret_cast<void *>(thread.execution.guest_rsp), &g[16], 8);
+    thread.execution.guest_rsp = g[Stack_pointer_register];
+    thread.execution.anchor[6] = g[Instruction_pointer_register];
+    thread.execution.anchor[7] = 1;
     thread.signal_mask = frame.context.mask[0] & ~Unmaskable;
     // カーネルに依存する拡張xstateではなく、現在の入口と同じx87/XMM範囲を復元する。
-    std::memcpy(reinterpret_cast<unsigned char *>(&r) - 512, frame.fx, 512);
+    std::memcpy(reinterpret_cast<unsigned char *>(&r) - Fx_state_size, frame.fx, Fx_state_size);
     thread.signal_frames.pop_back();
     return r.rax;
 }

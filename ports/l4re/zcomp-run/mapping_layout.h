@@ -7,19 +7,23 @@
 #include <vector>
 
 namespace Zcomp {
-constexpr size_t Max_mappings = 128;
+constexpr size_t Max_mappings = 512;
 
 struct File_fault_range {
-    uintptr_t first, last;
+    uintptr_t first;
+    uintptr_t last;
     unsigned flags;
     bool operator==(File_fault_range const &other) const
-    { return first == other.first && last == other.last && flags == other.flags; }
+    {
+        return first == other.first && last == other.last && flags == other.flags;
+    }
 };
 
 template<typename Backing>
 struct Mapping_span {
     uintptr_t address;
-    size_t size, offset;
+    size_t size;
+    size_t offset;
     unsigned flags;
     std::shared_ptr<Backing> backing;
     bool prepared = false;
@@ -44,19 +48,26 @@ struct Mapping_span {
 template<typename Backing>
 struct Mapping_layout {
     using Span = Mapping_span<Backing>;
+    // 範囲走査は開始番地順の表を前提とする。replace/protectもこの順序を維持する。
     std::vector<Span> spans;
 
     bool covers(uintptr_t first, size_t size, unsigned flags = 0, bool physical = false) const
     {
-        if (size > UINTPTR_MAX - first) return false;
-        uintptr_t last = first + size, cursor = first;
+        if (size > UINTPTR_MAX - first)
+            return false;
+        uintptr_t last = first + size;
+        uintptr_t cursor = first;
         for (auto const &span : spans) {
-            if (span.end() <= cursor) continue;
-            if (span.address > cursor || (span.flags & flags) != flags) return false;
+            if (span.end() <= cursor)
+                continue;
+            if (span.address > cursor || (span.flags & flags) != flags)
+                return false;
             uintptr_t end = physical ? span.address + span.mapped_size() : span.end();
-            if (end <= cursor) return false;
+            if (end <= cursor)
+                return false;
             cursor = std::min(last, end);
-            if (cursor == last) return true;
+            if (cursor == last)
+                return true;
         }
         return false;
     }
@@ -64,7 +75,8 @@ struct Mapping_layout {
     uintptr_t find_free(uintptr_t first, uintptr_t limit, size_t size,
                         size_t alignment = 1, uintptr_t bias_origin = 0) const
     {
-        if (!alignment || (alignment & (alignment - 1))) return 0;
+        if (!alignment || (alignment & (alignment - 1)))
+            return 0;
         first = std::max(first, bias_origin);
         auto align = [&](uintptr_t start) {
             // ELFのp_vaddr先頭が0でなくても、配置番地ではなくload biasをalignmentへ揃える。
@@ -73,8 +85,10 @@ struct Mapping_layout {
         };
         first = align(first);
         for (auto const &span : spans) {
-            if (span.end() <= first) continue;
-            if (span.address >= first && size <= span.address - first) break;
+            if (span.end() <= first)
+                continue;
+            if (span.address >= first && size <= span.address - first)
+                break;
             first = align(span.end());
         }
         return first <= limit && size <= limit - first ? first : 0;
@@ -85,13 +99,17 @@ struct Mapping_layout {
         uintptr_t last = first + size;
         std::vector<Span> result;
         for (auto const &span : spans) {
-            if (span.end() <= first || span.address >= last) result.push_back(span);
+            if (span.end() <= first || span.address >= last)
+                result.push_back(span);
             else {
-                if (span.address < first) result.push_back(span.slice(span.address, first));
-                if (span.end() > last) result.push_back(span.slice(last, span.end()));
+                if (span.address < first)
+                    result.push_back(span.slice(span.address, first));
+                if (span.end() > last)
+                    result.push_back(span.slice(last, span.end()));
             }
         }
-        if (replacement) result.push_back(*replacement);
+        if (replacement)
+            result.push_back(*replacement);
         std::sort(result.begin(), result.end(), [](auto const &a, auto const &b) { return a.address < b.address; });
         return result;
     }
@@ -101,12 +119,17 @@ struct Mapping_layout {
         uintptr_t last = first + size;
         std::vector<Span> result;
         for (auto const &span : spans) {
-            if (span.end() <= first || span.address >= last) { result.push_back(span); continue; }
-            if (span.address < first) result.push_back(span.slice(span.address, first));
+            if (span.end() <= first || span.address >= last) {
+                result.push_back(span);
+                continue;
+            }
+            if (span.address < first)
+                result.push_back(span.slice(span.address, first));
             auto middle = span.slice(std::max(first, span.address), std::min(last, span.end()));
             middle.flags = flags;
             result.push_back(std::move(middle));
-            if (span.end() > last) result.push_back(span.slice(last, span.end()));
+            if (span.end() > last)
+                result.push_back(span.slice(last, span.end()));
         }
         return result;
     }
@@ -122,7 +145,11 @@ struct Mapping_layout {
                 && spans[count - 1].prepared == span.prepared
                 && spans[count - 1].offset + spans[count - 1].size == span.offset)
                 spans[count - 1].size += span.size;
-            else { if (count != i) spans[count] = std::move(span); ++count; }
+            else {
+                if (count != i)
+                    spans[count] = std::move(span);
+                ++count;
+            }
         }
         spans.resize(count);
     }

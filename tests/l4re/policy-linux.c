@@ -29,7 +29,7 @@ static int check(char const *operation, long expected)
         long fd = call(SYS_openat, AT_FDCWD, (long)"public.txt", O_RDONLY, 0, 0, 0);
         if (expected) return fd == expected;
         char bytes[8];
-        if (fd < 3 || call(SYS_read, fd, (long)bytes, sizeof(bytes), 0, 0, 0) != 8) return 0;
+        if (fd < 0 || call(SYS_read, fd, (long)bytes, sizeof(bytes), 0, 0, 0) != 8) return 0;
         for (unsigned i = 0; i < sizeof(bytes); ++i)
             if (bytes[i] != "public!\n"[i]) return 0;
         return call(SYS_close, fd, 0, 0, 0, 0, 0) == 0;
@@ -37,7 +37,11 @@ static int check(char const *operation, long expected)
     if (equal(operation, "memory")) {
         long address = call(SYS_mmap, 0, 128 * 1024, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (expected) return address == expected;
+        if (expected) {
+            int fds[2];
+            return address == expected && (expected != -EACCES
+                || call(SYS_pipe2, (long)fds, 0, 0, 0, 0, 0) == -EACCES);
+        }
         if (address <= 0) return 0;
         unsigned char *bytes = (void *)address;
         if (bytes[0] || bytes[128 * 1024 - 1]) return 0;

@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "linux/identity.h"
+#include <l4/re/env>
 extern "C" {
 #include "scan.h"
 }
@@ -47,42 +48,8 @@ long rewrite_syscalls(unsigned char *code, size_t size)
 }
 
 namespace {
-void place_elf(Address_space &space, Loaded_elf &loaded, unsigned char const *bytes, uintptr_t placement_min)
+std::vector<unsigned char> read_elf_file(char const *path)
 {
-    auto const &image = loaded.image;
-    size_t size = image.last_page - image.first_page;
-    uintptr_t address = image.first_page;
-    if (image.header.e_type == ET_DYN) {
-        // 固定の基点を仮定せず、imageの全範囲とalignmentを満たす空きを選ぶ。ASLRは行わない。
-        address = space.find_free(placement_min, Mmap_end, size, image.alignment, image.first_page);
-        if (!address) fail("No aligned guest range is available for the ELF");
-        loaded.load_bias = address - image.first_page;
-    }
-    long result = space.reserve_elf_area(address, size);
-    if (result < 0) fail("Cannot reserve the ELF guest range", result);
-    for (size_t i = 0; i < loaded.image.count; ++i) {
-        auto const &p = loaded.image.segments[i];
-        uintptr_t start = loaded.load_bias + p.p_vaddr;
-        uintptr_t address = start & ~(Page_size - 1);
-        size_t prefix = start - address;
-        size_t size = (prefix + p.p_memsz + Page_size - 1) & ~(Page_size - 1);
-        // ページ先頭を含むファイル内容とELF BSSを区別する。BSSとページ端数はcreateでゼロ化する。
-        if ((p.p_vaddr & (Page_size - 1)) != (p.p_offset & (Page_size - 1)) || p.p_offset < prefix)
-            fail("The ELF segment is not page-congruent");
-        auto backing = std::make_shared<Memory_backing>();
-        result = backing->create(size, space.memory, bytes + p.p_offset - prefix,
-                                 p.p_filesz ? prefix + p.p_filesz : 0);
-        Guest_mapping span{address, size, 0, p.p_flags, backing};
-        if (result >= 0) result = prepare_executable(space, span, true);
-        if (result >= 0) result = change_mappings(space, address, size, space.mappings.replace(address, size, &span));
-        if (result < 0) fail("Cannot place and rewrite an ELF segment", result);
-    }
-}
-}
-
-void load_elf(Thread_state &thread, char const *path, uintptr_t placement_min)
-{
-    auto &space = *thread.process->address_space;
     FILE *file = std::fopen(path, "rb");
     if (!file)
         fail("Cannot open the guest ELF");
@@ -96,24 +63,96 @@ void load_elf(Thread_state &thread, char const *path, uintptr_t placement_min)
     if (std::fread(bytes.data(), 1, bytes.size(), file) != bytes.size())
         fail("Cannot read the entire guest ELF");
     std::fclose(file);
+    return bytes;
+}
+
+void place_elf(Address_space &space, Loaded_elf &loaded, unsigned char const *bytes, uintptr_t placement_min)
+{
+    auto const &image = loaded.image;
+    size_t size = image.last_page - image.first_page;
+    uintptr_t address = image.first_page;
+    if (image.header.e_type == ET_DYN) {
+        // 固定の基点を仮定せず、imageの全範囲とalignmentを満たす空きを選ぶ。ASLRは行わない。
+        address = space.find_free(placement_min, Mmap_end, size, image.alignment, image.first_page);
+        if (!address)
+            fail("No aligned guest range is available for the ELF");
+        loaded.load_bias = address - image.first_page;
+    }
+    long result = space.reserve_elf_area(address, size);
+    if (result < 0)
+        fail("Cannot reserve the ELF guest range", result);
+    for (size_t i = 0; i < loaded.image.count; ++i) {
+        auto const &segment = loaded.image.segments[i];
+        uintptr_t start = loaded.load_bias + segment.p_vaddr;
+        uintptr_t segment_address = start & ~(Page_size - 1);
+        size_t prefix = start - segment_address;
+        size_t segment_size = (prefix + segment.p_memsz + Page_size - 1) & ~(Page_size - 1);
+        // ページ先頭を含むファイル内容とELF BSSを区別する。BSSとページ端数はcreateでゼロ化する。
+        if ((segment.p_vaddr & (Page_size - 1)) != (segment.p_offset & (Page_size - 1)) || segment.p_offset < prefix)
+            fail("The ELF segment is not page-congruent");
+        auto backing = std::make_shared<Memory_backing>();
+        result = backing->create(segment_size, space.memory, bytes + segment.p_offset - prefix,
+                                 segment.p_filesz ? prefix + segment.p_filesz : 0);
+        Guest_mapping span{segment_address, segment_size, 0, segment.p_flags, backing};
+        if (result >= 0)
+            result = prepare_executable(space, span, true);
+        if (result >= 0)
+            result = change_mappings(space, segment_address, segment_size,
+                                     space.mappings.replace(segment_address, segment_size, &span));
+        if (result < 0)
+            fail("Cannot place and rewrite an ELF segment", result);
+    }
+}
+
+void load_static_segments(Address_space &space, Loaded_elf const &loaded, unsigned char const *bytes)
+{
+    for (size_t i = 0; i < loaded.image.count; ++i) {
+        auto const &p = loaded.image.segments[i];
+        uintptr_t address = p.p_vaddr & ~(Page_size - 1);
+        size_t size = ((p.p_vaddr + p.p_memsz + Page_size - 1) & ~(Page_size - 1)) - address;
+        auto region = std::make_unique<Region>(address, size, p.p_flags);
+        region->create();
+        auto data = region->alias + (p.p_vaddr - address);
+        std::memcpy(data, bytes + p.p_offset, p.p_filesz);
+        // ネイティブのL4 IPCにもsyscallがある。ロードしたLinux領域だけを走査する。
+        if (p.p_flags & PF_X) {
+            long result = rewrite_syscalls(data, p.p_filesz);
+            if (result < 0)
+                fail("Cannot rewrite the executable region; hybrid is not supported", result);
+        }
+        space.regions.push_back(std::move(region));
+    }
+}
+
+}
+
+void load_elf(Thread_state &thread, char const *path, uintptr_t placement_min)
+{
+    auto &space = *thread.process->address_space;
+    auto bytes = read_elf_file(path);
     auto &main = space.main_elf;
     if (auto error = zcomp_elf_validate(bytes.data(), bytes.size(), &main.image))
         fail(error);
     if (main.image.interpreter[0]) {
-        if (!space.memory.is_valid()) fail("Dynamic ELF loading requires linux_memory");
-        if (space.mmap_area.reserve() < 0) fail("Cannot reserve the guest address arena");
+        if (!space.memory.is_valid())
+            fail("Dynamic ELF loading requires linux_memory");
+        if (space.mmap_area.reserve() < 0)
+            fail("Cannot reserve the guest address arena");
         std::shared_ptr<File_object> interpreter;
         long result = lookup_file(*thread.filesystem->root, main.image.interpreter, interpreter);
-        if (result < 0) fail("Cannot resolve the ELF interpreter in linux_files", result);
+        if (result < 0)
+            fail("Cannot resolve the ELF interpreter in linux_files", result);
         if (auto error = zcomp_elf_validate(interpreter->data, interpreter->size, &space.interpreter.image))
             fail(error);
         if (space.interpreter.image.header.e_type != ET_DYN || space.interpreter.image.interpreter[0]
             || !space.interpreter.image.dynamic.p_type)
             fail("Expected a self-contained ET_DYN interpreter");
         // ET_EXECの指定番地は先に確保する。PIEはinterpreter配置後の空きから選び、相互衝突を避ける。
-        if (main.image.header.e_type == ET_EXEC) place_elf(space, main, bytes.data(), placement_min);
+        if (main.image.header.e_type == ET_EXEC)
+            place_elf(space, main, bytes.data(), placement_min);
         place_elf(space, space.interpreter, interpreter->data, placement_min);
-        if (main.image.header.e_type == ET_DYN) place_elf(space, main, bytes.data(), placement_min);
+        if (main.image.header.e_type == ET_DYN)
+            place_elf(space, main, bytes.data(), placement_min);
         std::printf("[zcomp-loader] main_type=%s bias=%#lx entry=%#lx phdr=%#lx\n",
                     main.image.header.e_type == ET_DYN ? "ET_DYN" : "ET_EXEC",
                     main.load_bias, main.entry(), main.phdr());
@@ -122,9 +161,12 @@ void load_elf(Thread_state &thread, char const *path, uintptr_t placement_min)
         return;
     }
     if (main.image.header.e_type == ET_DYN) {
-        if (auto error = zcomp_elf_validate_static_pie(bytes.data(), &main.image)) fail(error);
-        if (!space.memory.is_valid()) fail("Static PIE loading requires linux_memory");
-        if (space.mmap_area.reserve() < 0) fail("Cannot reserve the guest address arena");
+        if (auto error = zcomp_elf_validate_static_pie(bytes.data(), &main.image))
+            fail(error);
+        if (!space.memory.is_valid())
+            fail("Static PIE loading requires linux_memory");
+        if (space.mmap_area.reserve() < 0)
+            fail("Cannot reserve the guest address arena");
         // 自己再配置はguestのCRTが行う。ここで再配置すると、guestによる加算と二重適用になる。
         place_elf(space, main, bytes.data(), placement_min);
         std::printf("[zcomp-loader] static_pie=yes bias=%#lx entry=%#lx phdr=%#lx\n",
@@ -133,51 +175,51 @@ void load_elf(Thread_state &thread, char const *path, uintptr_t placement_min)
     }
     if (main.image.dynamic.p_type)
         fail("A dynamic ET_EXEC without an interpreter is not supported");
-    for (size_t i = 0; i < main.image.count; ++i) {
-        auto const &p = main.image.segments[i];
-        uintptr_t address = p.p_vaddr & ~(Page_size - 1);
-        size_t size = ((p.p_vaddr + p.p_memsz + Page_size - 1) & ~(Page_size - 1)) - address;
-        auto region = std::make_unique<Region>(address, size, p.p_flags);
-        region->create();
-        auto data = region->alias + (p.p_vaddr - address);
-        std::memcpy(data, bytes.data() + p.p_offset, p.p_filesz);
-        // ネイティブのL4 IPCにもsyscallがある。ロードしたLinux領域だけを走査する。
-        if (p.p_flags & PF_X) {
-            long result = rewrite_syscalls(data, p.p_filesz);
-            if (result < 0) fail("Cannot rewrite the executable region; hybrid is not supported", result);
-        }
-        space.regions.push_back(std::move(region));
-    }
+    load_static_segments(space, main, bytes.data());
 }
 
-uintptr_t prepare_stack(Address_space &space, int argc, char **argv)
+long prepare_stack(Address_space &space, int argc, char **argv,
+                   std::vector<std::string> const &environment, bool reserve_address)
 {
     auto region = std::make_unique<Region>(Stack_address, Stack_size, PF_R | PF_W);
-    region->create();
+    long result = region->try_create(L4Re::Env::env()->mem_alloc(), reserve_address);
+    if (result < 0)
+        return result;
     size_t cursor = Stack_size;
     std::vector<uint64_t> arguments;
     for (int i = 0; i < argc; ++i) {
         size_t length = std::strlen(argv[i]) + 1;
         if (length > cursor || cursor - length < 4096)
-            fail("Arguments do not fit in the initial stack");
+            return -E2BIG;
         cursor -= length;
         std::memcpy(region->alias + cursor, argv[i], length);
         arguments.push_back(Stack_address + cursor);
     }
-    // 未提供のvDSOや乱数をauxvに偽装して、対応しているように見せない。
+    // vDSOや乱数は未対応
     std::vector<uint64_t> words{static_cast<uint64_t>(argc)};
     words.insert(words.end(), arguments.begin(), arguments.end());
     // Linuxの起動コードが配列を安全にたどれるよう、argvのNULL終端を置く。
     words.push_back(0);
-    // L4Re用の環境変数を暗黙に引き継がせず、初版のenvpは空にする。
+    // execveで指定した環境だけをコピーし、nativeランタイムの環境は暗黙に渡さない。
+    for (auto const &value : environment) {
+        size_t length = value.size() + 1;
+        if (length > cursor || cursor - length < 4096)
+            return -E2BIG;
+        cursor -= length;
+        std::memcpy(region->alias + cursor, value.c_str(), length);
+        words.push_back(Stack_address + cursor);
+    }
     words.push_back(0);
     auto aux = [&words](uint64_t type, uint64_t value) {
-        words.push_back(type); words.push_back(value);
+        words.push_back(type);
+        words.push_back(value);
     };
     aux(AT_PAGESZ, Page_size);
     // libcの起動判定とgetuid/getgidの結果を一致させる。native側のIDや権限を引き継ぐ値ではない。
-    aux(AT_UID, Guest_uid); aux(AT_EUID, Guest_uid);
-    aux(AT_GID, Guest_gid); aux(AT_EGID, Guest_gid);
+    aux(AT_UID, Guest_uid);
+    aux(AT_EUID, Guest_uid);
+    aux(AT_GID, Guest_gid);
+    aux(AT_EGID, Guest_gid);
     aux(AT_SECURE, 0);
     aux(AT_ENTRY, space.main_elf.entry());
     aux(AT_BASE, space.interpreter.load_bias);
@@ -191,17 +233,19 @@ uintptr_t prepare_stack(Address_space &space, int argc, char **argv)
     aux(AT_NULL, 0);
     size_t bytes = words.size() * sizeof(uint64_t);
     if (bytes > cursor || cursor - bytes < 4096)
-        fail("Initial stack metadata does not fit");
+        return -E2BIG;
     cursor = (cursor - bytes) & ~size_t(15);
     std::memcpy(region->alias + cursor, words.data(), bytes);
     space.regions.push_back(std::move(region));
     return Stack_address + cursor;
 }
 
-void prepare_trampoline(Address_space &space)
+long prepare_trampoline(Address_space &space, bool reserve_address)
 {
     auto region = std::make_unique<Region>(0, Page_size, PF_R | PF_X);
-    region->create();
+    long result = region->try_create(L4Re::Env::env()->mem_alloc(), reserve_address);
+    if (result < 0)
+        return result;
     auto code = region->alias;
     std::memset(code, 0x90, Syscall_limit);
     // 任意の64ビット番地へ、レジスタを変更せずに飛ぶRIP相対の間接jmp。
@@ -211,8 +255,10 @@ void prepare_trampoline(Address_space &space)
     std::memcpy(code + Syscall_limit + sizeof(jump), &entry, sizeof(entry));
     // 範囲外の番号は未対応。偶然ゼロ埋め領域で走り続けないよう停止命令で埋める。
     for (size_t i = Syscall_limit + 14; i + 1 < Page_size; i += 2) {
-        code[i] = 0x0f; code[i + 1] = 0x0b;
+        code[i] = 0x0f;
+        code[i + 1] = 0x0b;
     }
     space.regions.push_back(std::move(region));
+    return 0;
 }
 }

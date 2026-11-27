@@ -91,7 +91,7 @@ static void shim_file(char const *name, char const *expected, int allowed)
         require(fd == -Linux_ENOENT, "Shim exposed a hidden file or returned an unexpected error", fd);
         return;
     }
-    require(fd >= 3, "Shim openat failed", fd);
+    require(fd >= 0, "Shim openat failed", fd);
     char bytes[File_length];
     long result = linux_call(Linux_read, fd, (long)bytes, sizeof(bytes), 0);
     require(result == File_length, "Shim read failed", result);

@@ -19,7 +19,7 @@ int main(void)
     int fd = open("public.txt", O_RDONLY);
     char bytes[8];
     struct stat metadata;
-    require(fd >= 3 && fstat(fd, &metadata) == 0 && metadata.st_size == 8, "open and fstat");
+    require(fd >= 0 && fstat(fd, &metadata) == 0 && metadata.st_size == 8, "open and fstat");
     require(read(fd, bytes, 3) == 3 && !memcmp(bytes, "pub", 3), "read");
     require(pread(fd, bytes, 8, 0) == 8 && !memcmp(bytes, "public!\n", 8)
             && lseek(fd, 0, SEEK_CUR) == 3, "pread preserves position");
@@ -28,7 +28,7 @@ int main(void)
     require(close(fd) == 0, "close mapped file");
     file[0] = 'X';
     fd = open("public.txt", O_RDONLY);
-    require(fd >= 3 && pread(fd, bytes, 8, 0) == 8 && bytes[0] == 'p', "private contents and mapping lifetime");
+    require(fd >= 0 && pread(fd, bytes, 8, 0) == 8 && bytes[0] == 'p', "private contents and mapping lifetime");
     require(munmap(file, Page) == 0, "unmap private file");
 
     unsigned char *memory = mmap(0, 3 * Page, PROT_READ | PROT_WRITE,

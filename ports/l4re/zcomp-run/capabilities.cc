@@ -36,7 +36,20 @@ long compare_caps(L4::Cap<void> first, L4::Cap<void> second)
     return result;
 }
 
-unsigned object_ws_rights(L4::Cap<void> cap)
+bool same_allocator(L4::Cap<L4Re::Mem_alloc> first, L4::Cap<L4Re::Mem_alloc> second)
+{
+    auto first_copy = L4Re::Util::make_unique_cap<void>();
+    auto second_copy = L4Re::Util::make_unique_cap<void>();
+    if (!first_copy.is_valid() || !second_copy.is_valid())
+        fail("Cannot allocate slots for allocator observation");
+
+    // 異なるW/Sの同一オブジェクトを別allocatorと誤認しないよう、同じRへ揃えて比較する。
+    copy_cap(first, first_copy.get(), L4_CAP_FPAGE_R);
+    copy_cap(second, second_copy.get(), L4_CAP_FPAGE_R);
+    return compare_caps(first_copy.get(), second_copy.get()) != 0;
+}
+
+unsigned observe_object_rights(L4::Cap<void> cap)
 {
     unsigned rights = L4_CAP_FPAGE_R;
     // 宣言値ではなく、権利を減らした複製との差からW/Sを観測する。Dなど全権利の監査ではない。
@@ -44,7 +57,8 @@ unsigned object_ws_rights(L4::Cap<void> cap)
         auto copy = L4Re::Util::make_unique_cap<void>();
         if (!copy.is_valid()) fail("Cannot allocate a slot for capability observation");
         copy_cap(cap, copy.get(), L4_CAP_FPAGE_RWS & ~bit);
-        if (!compare_caps(cap, copy.get())) rights |= bit;
+        if (!compare_caps(cap, copy.get()))
+            rights |= bit;
     }
     return rights;
 }
@@ -58,7 +72,7 @@ void describe_cap(char const *name, l4_cap_idx_t selector, char const *source)
     log_capability("[zcomp-cap] name=%s selector=%#lx present=%s source=%s\n",
                    name, selector, present ? "yes" : "no", source);
     if (present)
-        log_capability("[zcomp-cap-rights] name=%s rights=%u\n", name, object_ws_rights(cap));
+        log_capability("[zcomp-cap-rights] name=%s rights=%u\n", name, observe_object_rights(cap));
 }
 }
 
@@ -83,22 +97,21 @@ void describe_initial_capabilities()
 void describe_memory_allocators(std::initializer_list<Named_allocator> allocators)
 {
     for (auto const &item : allocators) {
-        if (!item.cap.is_valid()) continue;
+        if (!item.cap.is_valid())
+            continue;
         L4Re::Mem_alloc::Stats stats{};
         long result = item.cap->info(stats);
         if (result < 0) fail("Cannot inspect a memory allocator", result);
         log_capability("[zcomp-cap-memory] name=%s quota=%lu used=%lu\n", item.name,
                        static_cast<unsigned long>(stats.quota), static_cast<unsigned long>(stats.quota_used));
         for (auto const &other : allocators) {
-            if (&other == &item) break;
-            if (!other.cap.is_valid()) continue;
-            auto a = L4Re::Util::make_unique_cap<void>(), b = L4Re::Util::make_unique_cap<void>();
-            if (!a.is_valid() || !b.is_valid()) fail("Cannot allocate slots for allocator observation");
-            // 異なるW/Sの同一オブジェクトを別allocatorと誤認しないよう、同じRへ揃えて比較する。
-            copy_cap(item.cap, a.get(), L4_CAP_FPAGE_R);
-            copy_cap(other.cap, b.get(), L4_CAP_FPAGE_R);
+            // 対を一度だけ出力するため、現在の要素より前だけを比較する。
+            if (&other == &item)
+                break;
+            if (!other.cap.is_valid())
+                continue;
             log_capability("[zcomp-cap-alias] first=%s second=%s same=%s\n",
-                           other.name, item.name, compare_caps(a.get(), b.get()) ? "yes" : "no");
+                           other.name, item.name, same_allocator(item.cap, other.cap) ? "yes" : "no");
         }
     }
 }

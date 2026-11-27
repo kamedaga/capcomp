@@ -14,6 +14,7 @@ CASES = {
     "bypass-dynamic": ("db-full", "db-hide"),
     "busybox": ("bb-echo", "bb-cat", "bb-hide", "bb-secr", "bb-full", "bb-sha", "bb-wc"),
     "sqlite": ("sq-mem", "sq-read"),
+    "exec": ("ex-ok", "ex-low"),
 }
 EXIT_STATUS = {"bb-hide": 1, "bb-secr": 1}
 DENIED_CAPS = {"no-out": "linux_stdout", "no-file": "linux_files",
@@ -81,6 +82,8 @@ def validate(text, selected, work):
         elif case == "pthread":
             require("PASS: Pthread create/join, private TLS, mutex, condition variable, and futex." in actual,
                     "Thread operations failed")
+            require("PASS: Async signal preserved GPR, flags, XMM, red zone, and TLS." in actual,
+                    "Asynchronous signal state was corrupted")
         elif case.startswith("db-"):
             secret = "readable" if case == "db-full" else "hidden"
             require(f"PASS: route=shim public=readable secret={secret}" in actual, f"Shim policy failed: {case}")
@@ -103,6 +106,10 @@ def validate(text, selected, work):
             else:
                 require(re.search(rf"name={LIMITED_CAPS[case]} quota=65536 used=\d+", diagnostic),
                         f"Expected a 64 KiB allocator: {case}")
+        elif case == "ex-low":
+            require(actual == "PASS: Exec preparation failure preserved the old image.\n", "Exec failure changed the old image")
+            require("name=linux_memory quota=65536 " in diagnostic, "Missing exec allocation limit")
+            require("name=linux_stdin rights=4" in diagnostic, "Expected a read-only input capability")
         else:
             require(actual == (work / f"{case}.native.out").read_text(), f"Native output mismatch: {case}")
         print(f"PASS: {case}")

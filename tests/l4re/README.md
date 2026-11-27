@@ -41,5 +41,46 @@ SQLiteはメモリ上の表の作成・挿入・更新・COMMIT・集計と、�
 同じ配布ELFによるLinuxの出力と比較し、BusyBoxの拒否2件は終了値1も照合します。
 ベンチマークは`ports/l4re/zcomp-bench/`で別管理します。
 
+対話的なBusyBox shを起動する場合と、その入力・fork/exec/waitを自動確認する場合：
+
+```sh
+L4RE_CASE=shell make l4re-zcomp
+L4RE_CASE=shell make check-l4re-zcomp
+L4RE_CASE=dash make l4re-zcomp
+L4RE_CASE=dash make check-l4re-zcomp
+L4RE_CASE=exec make check-l4re-zcomp
+```
+
+シェルでは次の操作を実行できます。
+
+```sh
+cat < public.txt | wc -c
+echo hello > /tmp/out
+echo world >> /tmp/out
+cat /tmp/out
+```
+
+入力用のkernel Vconは`linux_stdin`としてRWで渡し、`/bin`には明示したコマンドだけを公開します。
+`/tmp`は`linux_tmp`のRW Dataspaceを使う一時領域で、8ファイル・各64 KiBまでです。公開ROMは読み取り専用です。
+パイプは`linux_memory`で確保した共有Dataspaceを使い、バッファは4 KiBです。別Taskの更新待ちは1 ms間隔で再確認します。
+`shell`はパイプ・EOF・リダイレクトと拒否も確認します。
+`exec`は連続exec、argv/envp・TLS・signal状態、fd共有とCLOEXEC、割当失敗後の継続に加え、
+パイプの複製・nonblocking・writevの不可分性・SIGPIPEを確認します。
+RだけのVconによる入力がkernelに拒否されることも確認します。
+
+`sleep 60`や`sh -c 'while :; do :; done'`をCtrl-Cで中断できます。
+Ctrl-Zで停止し、`jobs`で確認、`bg`で裏へ再開、`fg`で前景へ戻せます。QEMUの終了はCtrl-Aの後に`x`です。
+`shell`の試験は待機中・計算中・パイプのCtrl-C、Ctrl-Z／jobs／bg／fg、背景のjobを巻き込まないこと、端末EOFも確認します。
+`dash`はAlpineのdash 0.5.13.1-r2を無変更で使い、同じ試験を実行します。外部コマンドは公開したBusyBoxです。
+dashとAPKのhashを固定し、同じ配布muslでnative Linuxの組込み・外部実行・パイプも先に確認します。
+`exec`はvforkのデータ・写像内容の共有、親の待機、失敗したexec後の継続、exec／終了時の再開も確認します。
+vfork先はnative環境を分けてguestのページを共有します。exec前のmmap／mprotect／munmapと多thread親からのvforkは未対応です。
+
+`linux_tty`はkernel VconのRW capabilityです。最小限の端末処理はshim内に置き、前景のprocess groupへsignalを送ります。
+signal送信先・session・process groupはforkで共有する家族のDataspace内に限定し、各Taskの制御threadが自Taskのthreadだけを操作します。
+計算中への配送と停止・再開は1 ms間隔で確認し、レジスタを専用stackへ保存してから停止中のthreadを待機させます。
+`pthread`ではsyscallなしの計算中にsignal handlerから復帰し、GPR・flags・XMM・red zone・TLSが保たれることも確認します。
+PTYと完全なtermiosは未対応です。
+
 ゲストとshimは同じTaskです。完全な閉じ込めや出力禁止を主張する試験ではありません。
 汎用allocatorなどの初期権限も残るため、Capabilityの範囲とLinux syscallの範囲を同一視しません。

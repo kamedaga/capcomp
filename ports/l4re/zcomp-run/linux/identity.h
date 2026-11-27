@@ -4,7 +4,8 @@
 
 namespace Zcomp {
 // Linux側の所有者情報は単一の仮想IDに限定する。nativeの実行権限をUIDへ置き換えない。
-constexpr uint32_t Guest_uid = 1000, Guest_gid = 1000;
+constexpr uint32_t Guest_uid = 1000;
+constexpr uint32_t Guest_gid = 1000;
 
 inline long set_guest_identity(uint64_t requested, uint32_t current)
 {

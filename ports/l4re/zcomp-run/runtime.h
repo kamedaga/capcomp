@@ -37,7 +37,8 @@ public:
     Region &operator=(Region const &) = delete;
     void create();
     void publish();
-    long try_create(L4::Cap<L4Re::Mem_alloc> allocator);
+    long reserve();
+    long try_create(L4::Cap<L4Re::Mem_alloc> allocator, bool reserve_address = true);
     long try_publish();
     L4::Cap<L4Re::Dataspace> dataspace() const { return _dataspace; }
     long import(L4::Cap<L4Re::Dataspace> dataspace);
@@ -54,31 +55,60 @@ private:
 
 // fdまたはnamespaceのcacheが実体を参照している間は、写像とCapabilityを保持する。
 struct File_object {
-    enum class Kind { Regular, Console };
+    enum class Kind {
+        Regular,
+        Console,
+        Input,
+        Pipe_read,
+        Pipe_write,
+        Temporary,
+    };
     ~File_object();
     File_object() = default;
     File_object(File_object const &) = delete;
     File_object &operator=(File_object const &) = delete;
     Kind kind = Kind::Regular;
+    bool terminal = false;
     L4::Cap<L4Re::Dataspace> dataspace;
     L4::Cap<L4::Vcon> console;
     unsigned char *data = nullptr;
     size_t size = 0;
     uint64_t inode = 0;
+    std::shared_ptr<Shared_pipe> pipe;
+    std::shared_ptr<struct Temporary_files> temporary;
+    size_t temporary_index = 0;
 };
 
 struct Registers {
-    uint64_t rax, rdi, rsi, rdx, r10, r8, r9;
-    uint64_t rbx, rbp, r12, r13, r14, r15, rcx, r11, flags;
+    uint64_t rax;
+    uint64_t rdi;
+    uint64_t rsi;
+    uint64_t rdx;
+    uint64_t r10;
+    uint64_t r8;
+    uint64_t r9;
+    uint64_t rbx;
+    uint64_t rbp;
+    uint64_t r12;
+    uint64_t r13;
+    uint64_t r14;
+    uint64_t r15;
+    uint64_t rcx;
+    uint64_t r11;
+    uint64_t flags;
 };
 static_assert(sizeof(Registers) == 128, "アセンブリの保存フレームと一致する必要があります。");
 static_assert(offsetof(Registers, rcx) == 104, "RCXの復元位置と一致する必要があります。");
 static_assert(offsetof(Registers, flags) == 120, "フラグの復元位置と一致する必要があります。");
 
+struct Memory_slab;
+using Memory_slabs = std::array<std::shared_ptr<Memory_slab>, 32>;
 struct Memory_slab {
     static constexpr size_t Max_bytes = 1024 * 1024;
     size_t size = 0;
     L4Re::Util::Unique_cap<L4Re::Dataspace> cap;
+    // pool破棄後もleaseが実体を保持できるよう、poolへの参照は所有しない。
+    std::weak_ptr<Memory_slabs> pool;
     bool take(size_t bytes, size_t &offset);
     void release(size_t offset, size_t bytes);
     bool empty() const;
@@ -92,6 +122,8 @@ struct Memory_backing {
     ~Memory_backing();
     size_t size = 0;
     bool file = false;
+    // vforkへ渡した実体は、別Taskの写像をこの管理表だけでは把握できない。
+    bool externally_shared = false;
     L4Re::Util::Unique_cap<L4Re::Dataspace> cap;
     // 部分munmap後も、残った区間がある間は割当全体を保持する。生きたページを再利用しない。
     std::shared_ptr<Memory_slab> slab;
@@ -105,17 +137,11 @@ using Guest_mapping = Mapping_span<Memory_backing>;
 
 class Dataspace_pool {
 public:
-    // 使用中の部分も含めて1 MiB以内に収め、保持枠を増やすだけの最適化にしない。
-    static constexpr size_t Max_bytes = Memory_slab::Max_bytes;
-    // 通常は一つの連続実体を使い、小さいquotaで縮小した場合だけ複数実体を許す。
-    static constexpr size_t Slab_bytes = Max_bytes, Max_slabs = 16;
+    // 空のslabの保持は1 MiBまで。使用中の実体はallocatorのquota内で増やせる。
     long take(Memory_backing &backing, L4::Cap<L4Re::Mem_alloc> memory, bool &reused);
     bool reclaim();
-    size_t bytes() const { return _bytes; }
 private:
-    // leaseも実体を所有するため、pool破棄と失敗経路の一時参照の寿命を取り違えない。
-    std::array<std::shared_ptr<Memory_slab>, Max_slabs> _slabs;
-    size_t _bytes = 0;
+    std::shared_ptr<Memory_slabs> _slabs = std::make_shared<Memory_slabs>();
 };
 
 // LinuxのPROT_NONE写像とは別のnative予約。穴もguest allocatorが再利用できるよう全体を保持する。
@@ -129,7 +155,9 @@ struct Guest_reservation {
     bool owns_native_area = false;
     long reserve(Guest_reservation const *parent = nullptr);
     bool contains(uintptr_t start, size_t length) const
-    { return start >= address && start - address <= size && length <= size - (start - address); }
+    {
+        return start >= address && start - address <= size && length <= size - (start - address);
+    }
 };
 
 struct Loaded_elf {
@@ -141,7 +169,8 @@ struct Loaded_elf {
 
 struct Address_space {
     size_t execution_threads = 0;
-    Loaded_elf main_elf, interpreter;
+    Loaded_elf main_elf;
+    Loaded_elf interpreter;
     std::vector<std::unique_ptr<Region>> regions;
     ~Address_space();
     Guest_reservation mmap_area;
@@ -162,7 +191,8 @@ struct Address_space {
 };
 
 long attach_mapping(Guest_mapping const &mapping);
-long change_mappings(Address_space &space, uintptr_t address, size_t size, std::vector<Guest_mapping> next);
+long change_mappings(Address_space &space, uintptr_t address, size_t size, std::vector<Guest_mapping> next,
+                     bool reclaim_replaced = false);
 long prepare_executable(Address_space &space, Guest_mapping &mapping, bool unpublished);
 long rewrite_syscalls(unsigned char *code, size_t size);
 
@@ -178,14 +208,19 @@ struct File_namespace {
     void remember(std::string const &name, std::shared_ptr<File_object> const &file);
     bool clear_cache();
 private:
-    struct Cache_entry { std::string name; std::shared_ptr<File_object> file; };
+    struct Cache_entry {
+        std::string name;
+        std::shared_ptr<File_object> file;
+    };
     // fd数とは別に保持する参照なので、件数とページ単位の写像容量を両方制限する。
     std::array<Cache_entry, Cache_entries> _cache{};
-    size_t _cached_bytes = 0, _next = 0;
+    size_t _cached_bytes = 0;
+    size_t _next = 0;
 };
 
 struct Fs_context {
     std::shared_ptr<File_namespace> root = std::make_shared<File_namespace>();
+    std::shared_ptr<Temporary_files> temporary;
     uint32_t umask = 0022;
     // 相対パスのcwdは公開rootに固定する。chdirやdirectory fdはまだ実装しない。
 };
@@ -196,11 +231,21 @@ struct Runtime {
     std::unique_ptr<Thread_state> main_thread;
 };
 
+// execの準備中はguestの番地へ写像しない。失敗時に旧プログラムへ戻れるよう実体だけを所有する。
+struct Exec_image {
+    std::shared_ptr<Address_space> space = std::make_shared<Address_space>();
+    std::vector<Guest_mapping> mappings;
+    uintptr_t stack = 0;
+};
+
 [[noreturn]] void fail(char const *message, long error = 0);
 long lookup_file(File_namespace &root, char const *path, std::shared_ptr<File_object> &file);
 void load_elf(Thread_state &thread, char const *path, uintptr_t placement_min = Mmap_start);
-uintptr_t prepare_stack(Address_space &space, int argc, char **argv);
-void prepare_trampoline(Address_space &space);
+long prepare_stack(Address_space &space, int argc, char **argv,
+                   std::vector<std::string> const &environment = {}, bool reserve_address = true);
+long prepare_trampoline(Address_space &space, bool reserve_address = true);
+long exec_process(Thread_state &thread, Registers const &registers);
+int run_exec_images(Thread_state &thread);
 
 extern "C" long zcomp_enter(Execution_context *context, uintptr_t entry, uintptr_t stack);
 extern "C" long zcomp_resume(Execution_context *context);

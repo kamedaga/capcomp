@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,8 @@ static pthread_cond_t condition = PTHREAD_COND_INITIALIZER;
 static unsigned ready, start, counter;
 static long process, tids[Threads];
 static _Thread_local unsigned tls_value = 7;
+static volatile sig_atomic_t signal_armed, signal_received;
+static void caught_signal(int signal) { if (signal == SIGUSR1) signal_received = 1; }
 
 static void require(int ok, char const *step)
 {
@@ -39,6 +42,30 @@ static void *worker(void *argument)
     return (void *)(uintptr_t)(id + 10);
 }
 
+static void *compute_with_signal(void *unused)
+{
+    (void)unused;
+    int damaged;
+    // armed後はsyscallを一度も呼ばない。非同期の入口とsigreturnの両方が状態を保つ必要がある。
+    __asm__ volatile(
+        "movabs $0x13579bdf2468ace0, %%rax\n"
+        "mov %%rax, %%rcx\n mov %%rax, %%r11\n"
+        "mov %%rax, -8(%%rsp)\n mov %%rax, -128(%%rsp)\n"
+        "pcmpeqd %%xmm0, %%xmm0\n std\n movl $1, %[armed]\n"
+        "1: cmpl $0, %[received]\n je 1b\n"
+        "xor %[result], %[result]\n movabs $0x13579bdf2468ace0, %%rdx\n"
+        "cmp %%rdx, %%rax\n jne 2f\n cmp %%rdx, %%rcx\n jne 2f\n cmp %%rdx, %%r11\n jne 2f\n"
+        "cmp %%rdx, -8(%%rsp)\n jne 2f\n cmp %%rdx, -128(%%rsp)\n jne 2f\n"
+        "pmovmskb %%xmm0, %%edx\n cmp $65535, %%edx\n jne 2f\n"
+        "pushfq\n pop %%rdx\n test $0x400, %%edx\n jz 2f\n jmp 3f\n"
+        "2: mov $1, %[result]\n 3: cld\n"
+        : [result] "=&r"(damaged), [armed] "=m"(signal_armed)
+        : [received] "m"(signal_received)
+        : "rax", "rcx", "rdx", "r11", "xmm0", "cc", "memory");
+    require(!damaged && tls_value == 7, "async signal preserved GPR, flags, XMM, red zone, and TLS");
+    return 0;
+}
+
 int main(void)
 {
     process = getpid();
@@ -59,7 +86,16 @@ int main(void)
         require(tids[i] > 0 && tids[i] != process, "worker TID");
     }
     require(tids[0] != tids[1] && counter == Threads * Iterations && tls_value == 7, "shared counter and private TLS");
+    struct sigaction action = {.sa_handler = caught_signal};
+    sigemptyset(&action.sa_mask);
+    require(sigaction(SIGUSR1, &action, 0) == 0 && pthread_attr_init(&attributes) == 0
+            && pthread_attr_setstacksize(&attributes, 65536) == 0
+            && pthread_create(&threads[0], &attributes, compute_with_signal, 0) == 0, "start signal computation");
+    while (!signal_armed) syscall(SYS_sched_yield);
+    require(pthread_kill(threads[0], SIGUSR1) == 0 && pthread_join(threads[0], 0) == 0
+            && pthread_attr_destroy(&attributes) == 0, "interrupt and join computation");
     require(pthread_mutex_destroy(&lock) == 0 && pthread_cond_destroy(&condition) == 0, "destroy synchronization");
     puts("PASS: Pthread create/join, private TLS, mutex, condition variable, and futex.");
+    puts("PASS: Async signal preserved GPR, flags, XMM, red zone, and TLS.");
     return 0;
 }

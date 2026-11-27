@@ -6,14 +6,23 @@
 #include <cpuid.h>
 
 enum { Bench_samples = 7, Bench_capacity = 112 };
-struct Bench_result { char const *name; unsigned sample; uint64_t iterations, ns, ticks; };
+struct Bench_result {
+    char const *name;
+    unsigned sample;
+    uint64_t iterations;
+    uint64_t ns;
+    uint64_t ticks;
+};
 static struct Bench_result bench_results[Bench_capacity];
 static unsigned bench_count;
 static volatile uint64_t bench_sink;
 
 static void bench_require(int valid, char const *message)
 {
-    if (!valid) { fprintf(stderr, "FAIL: benchmark %s\n", message); exit(1); }
+    if (!valid) {
+        fprintf(stderr, "FAIL: benchmark %s\n", message);
+        exit(1);
+    }
 }
 
 static uint64_t bench_clock(void)
@@ -25,7 +34,8 @@ static uint64_t bench_clock(void)
 
 static uint64_t bench_tsc(void)
 {
-    uint32_t low, high;
+    uint32_t low;
+    uint32_t high;
     // TSCはCPUサイクル数ではない。前後の処理が測定区間を越えないよう順序を固定する。
     __asm__ volatile("mfence; lfence; rdtsc; lfence" : "=a"(low), "=d"(high) :: "memory");
     return ((uint64_t)high << 32) | low;
@@ -45,9 +55,11 @@ static void bench_run(char const *name, uint64_t iterations, void (*operation)(u
     // ロード・最初のpage faultは除外する。出力も全測定が終わるまで行わない。
     operation(iterations / 10 + 1);
     for (unsigned sample = 0; sample < Bench_samples; ++sample) {
-        uint64_t ns = bench_clock(), ticks = bench_tsc();
+        uint64_t ns = bench_clock();
+        uint64_t ticks = bench_tsc();
         operation(iterations);
-        uint64_t end_ticks = bench_tsc(), end_ns = bench_clock();
+        uint64_t end_ticks = bench_tsc();
+        uint64_t end_ns = bench_clock();
         // KIP時計は割込み間で同じ値を返せる。0 nsを高速という結果へ読み替えず、生の値として残す。
         bench_require(end_ticks > ticks && end_ns >= ns, "clock moved backwards");
         bench_require(bench_count < Bench_capacity, "result capacity");
@@ -66,9 +78,11 @@ static inline void bench_record_ticks(char const *name, unsigned sample, uint64_
 
 static void bench_report(char const *suite)
 {
-    unsigned a, b, c, d;
+    unsigned denominator, numerator, crystal_hz, unused;
     uint64_t hz = 0;
-    if (__get_cpuid(0x15, &a, &b, &c, &d) && a && b && c) hz = (uint64_t)c * b / a;
+    if (__get_cpuid(0x15, &denominator, &numerator, &crystal_hz, &unused)
+        && denominator && numerator && crystal_hz)
+        hz = (uint64_t)crystal_hz * numerator / denominator;
     printf("BENCH_CLOCK suite=%s tsc_hz=%llu\n", suite, (unsigned long long)hz);
     for (unsigned i = 0; i < bench_count; ++i) {
         struct Bench_result const *r = &bench_results[i];

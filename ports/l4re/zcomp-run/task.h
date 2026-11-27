@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime.h"
+#include "linux/control_state.h"
 #include <l4/re/util/unique_cap>
 #include <l4/sys/factory>
 #include <l4/sys/thread>
@@ -19,24 +20,42 @@ struct Local_dataspace {
 };
 
 struct Shared_offset {
-    struct Value { uint32_t locked; size_t offset; };
+    struct Value {
+        uint32_t locked;
+        uint32_t flags;
+        size_t offset;
+    };
     Local_dataspace page;
     Value &value() { return *reinterpret_cast<Value *>(page.data); }
 };
 struct Process_family {
+    // 先頭2ページはguest終了とnative Task停止のbitmap。後続は家族内の制御状態。
+    static constexpr size_t Bytes = 2 * Page_size + ((sizeof(Family_control) + Page_size - 1) & ~(Page_size - 1));
     Local_dataspace ids;
     L4::Cap<L4Re::Mem_alloc> memory;
+    bool task_dead(uint32_t pid) const;
+    void mark_task_dead(uint32_t pid);
+    Family_control &control() { return *reinterpret_cast<Family_control *>(ids.data + 2 * Page_size); }
 };
 
 struct Child_task {
     // Threadを先に停止し、消えたTaskのmappingへ復帰する競合を防いでから供給元を解放する。
     ~Child_task();
     uint32_t pid = 0;
-    bool ready = false, exited = false, clone_child = false;
+    bool ready = false;
+    bool exited = false;
+    bool clone_child = false;
+    bool vfork = false;
+    bool vfork_done = false;
     bool indirect = false;
     std::weak_ptr<Process_state> local_process;
     int status = 0;
     int termination_signal = 0;
+    uint64_t seen_stops = 0;
+    uint64_t seen_continues = 0;
+    uint64_t notified_stops = 0;
+    uint64_t notified_continues = 0;
+    uint32_t group = 1;
     l4_cap_idx_t next_cap = 0x20000;
     L4Re::Util::Unique_del_cap<L4::Task> task = L4Re::Util::make_unique_del_cap<L4::Task>();
     L4Re::Util::Unique_del_cap<L4::Thread> thread = L4Re::Util::make_unique_del_cap<L4::Thread>();
@@ -44,7 +63,13 @@ struct Child_task {
     L4Re::Util::Unique_del_cap<L4::Ipc_gate> parent = L4Re::Util::make_unique_del_cap<L4::Ipc_gate>();
     std::vector<std::unique_ptr<Local_dataspace>> storage;
     std::vector<l4re_env_cap_entry_t> named_caps;
-    std::vector<std::shared_ptr<File_description>> inherited_files;
+    // capの供給元は保持するが、Linuxの開いた端点として数えてEOFを妨げてはいけない。
+    struct Inherited_file {
+        std::shared_ptr<File_object> object;
+        std::shared_ptr<Shared_offset> offset;
+    };
+    std::vector<Inherited_file> inherited_files;
+    std::shared_ptr<Process_family> family;
     // 未処理のfile EOF faultをSIGSEGVと区別するための、子から更新される互換性用情報。
     std::vector<File_fault_range> file_faults;
     long create(L4::Cap<L4Re::Mem_alloc> memory);
@@ -60,6 +85,7 @@ constexpr long Guest_exit_protocol = 0x5a44;
 constexpr long Adopt_protocol = 0x5a45;
 constexpr long Forward_exit_protocol = 0x5a46;
 constexpr long File_fault_protocol = 0x5a47;
+constexpr long Vfork_done_protocol = 0x5a48;
 long clone_process(Thread_state &thread, Registers const &registers);
 long wait_child(Thread_state &thread, Registers const &registers);
 int restore_fork_child();

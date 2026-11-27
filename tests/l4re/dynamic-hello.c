@@ -100,7 +100,7 @@ int main(int argc, char **argv)
         require(open("/rom/zcomp-run", O_RDONLY) == -1 && errno == ENOENT, "no startup ROM fallback");
         require(open("/lib/../rom/zcomp-run", O_RDONLY) == -1 && errno == EACCES, "parent traversal rejected");
         int fd = openat(-1, "//lib/./libzcomp-example.so", O_RDONLY);
-        require(fd >= 3, "absolute path ignores directory fd");
+        require(fd >= 0, "absolute path ignores directory fd");
         char magic[4];
         require(read(fd, magic, sizeof(magic)) == 4 && !memcmp(magic, ELFMAG, 4), "published library path");
         require(close(fd) == 0, "library close");

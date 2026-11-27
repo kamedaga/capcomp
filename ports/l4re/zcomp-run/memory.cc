@@ -24,22 +24,31 @@ void Region::create()
         fail("Cannot prepare the memory region", result);
 }
 
-long Region::try_create(L4::Cap<L4Re::Mem_alloc> allocator)
+long Region::reserve()
+{
+    // ITASの管理範囲外にある0番地だけは、publishで自taskへ直接マップする。
+    if (address == 0 || _reserved)
+        return 0;
+
+    // 既存のランタイムやUTCBを上書きしないよう、指定番地の予約成立を確認する。
+    auto rm = L4Re::Env::env()->rm();
+    l4_addr_t wanted = address;
+    long result = rm->reserve_area(&wanted, size);
+    if (result < 0 || wanted != address) {
+        if (result >= 0)
+            rm->free_area(wanted);
+        return result < 0 ? result : -L4_EADDRNOTAVAIL;
+    }
+    _reserved = true;
+    return 0;
+}
+
+long Region::try_create(L4::Cap<L4Re::Mem_alloc> allocator, bool reserve_address)
 {
     auto env = L4Re::Env::env();
-    // MAP_FIXEDのように既存のランタイムやUTCBを上書きしてはならない。
-    long result;
-    // ITASの管理範囲外にある0番地だけは、publishで自taskへ直接マップする。
-    if (address != 0) {
-        l4_addr_t wanted = address;
-        result = env->rm()->reserve_area(&wanted, size);
-        if (result < 0 || wanted != address) {
-            if (result >= 0)
-                env->rm()->free_area(wanted);
-            return result < 0 ? result : -L4_EADDRNOTAVAIL;
-        }
-        _reserved = true;
-    }
+    long result = reserve_address ? reserve() : 0;
+    if (result < 0)
+        return result;
     if (!_dataspace.is_valid()) {
         _dataspace = L4Re::Util::cap_alloc.alloc<L4Re::Dataspace>();
         if (!_dataspace.is_valid())
@@ -119,18 +128,15 @@ long Region::attach_visible()
         flags |= L4Re::Rm::F::W;
     if (elf_flags & PF_X)
         flags |= L4Re::Rm::F::X;
-    l4_addr_t start = address;
-    l4_addr_t wanted = start;
+    l4_addr_t wanted = address;
+    auto cap_rights = elf_flags & PF_W ? L4_CAP_FPAGE_RW : L4_CAP_FPAGE_R;
     long result = L4Re::Env::env()->rm()->attach(&wanted, size,
-                                               flags, L4::Ipc::make_cap(_dataspace,
-                                                   elf_flags & PF_W ? L4_CAP_FPAGE_RW : L4_CAP_FPAGE_R),
-                                               0);
-    if (result < 0 || wanted != start)
+        flags, L4::Ipc::make_cap(_dataspace, cap_rights), 0);
+    if (result < 0 || wanted != address)
         return result < 0 ? result : -L4_EADDRNOTAVAIL;
     _attached = true;
-    return _dataspace->map_region(0,
-                                  L4Re::Dataspace::Flags(flags.raw & L4Re::Rm::F::RWX),
-                                  start, address + size);
+    auto protection = L4Re::Dataspace::Flags(flags.raw & L4Re::Rm::F::RWX);
+    return _dataspace->map_region(0, protection, address, address + size);
 }
 
 Region::~Region()
@@ -154,7 +160,8 @@ long Region::import(L4::Cap<L4Re::Dataspace> dataspace)
     l4_addr_t wanted = address;
     long result = L4Re::Env::env()->rm()->reserve_area(&wanted, size);
     if (result < 0 || wanted != address) {
-        if (result >= 0) L4Re::Env::env()->rm()->free_area(wanted);
+        if (result >= 0)
+            L4Re::Env::env()->rm()->free_area(wanted);
         return result < 0 ? result : -L4_EADDRNOTAVAIL;
     }
     _reserved = true;
@@ -176,10 +183,11 @@ bool Address_space::accessible(uintptr_t address, size_t size, unsigned flags) c
 {
     // ポインタ検査はLinuxのEFAULT用であり、同一task内部のセキュリティ境界ではない。
     auto contains = [&](auto const &region) {
-        return region && region->address != 0 && (region->elf_flags & flags) == flags
-            && address >= region->address
-            && address - region->address <= region->size
-            && size <= region->size - (address - region->address);
+        if (!region || region->address == 0 || (region->elf_flags & flags) != flags
+            || address < region->address)
+            return false;
+        size_t offset = address - region->address;
+        return offset <= region->size && size <= region->size - offset;
     };
     for (auto const &region : regions)
         if (contains(region))

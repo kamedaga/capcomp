@@ -7,7 +7,8 @@ TARGET = zcomp-run
 SYSTEMS = amd64-l4f
 SRC_CC = main.cc state.cc memory.cc mappings.cc loader.cc capabilities.cc bootstrap.cc \
          task.cc linux/dispatch.cc linux/files.cc linux/mmap.cc linux/tls.cc linux/fork.cc \
-         linux/lifecycle.cc linux/threads.cc linux/futex.cc linux/signals.cc
+         linux/lifecycle.cc linux/threads.cc linux/futex.cc linux/signals.cc linux/exec.cc \
+         linux/pipe.cc linux/temporary.cc linux/control.cc linux/terminal.cc linux/wait.cc
 SRC_C = elf_image.c scan.c Decoder.c DecoderData.c SharedData.c Register.c
 SRC_S = entry.S
 REQUIRES_LIBS = l4re-util libstdc++ libpthread

@@ -15,8 +15,10 @@
 #define ZCOMP_ANCHOR_RSP 24
 #define ZCOMP_ANCHOR_PID 32
 #define ZCOMP_ANCHOR_CACHED_CALLS 40
-#define ZCOMP_CTX_NATIVE_FS_SELECTOR 66144
-#define ZCOMP_CTX_GUEST_FS_SELECTOR 66146
+#define ZCOMP_ANCHOR_ASYNC_IP 48
+#define ZCOMP_ANCHOR_ASYNC 56
+#define ZCOMP_CTX_NATIVE_FS_SELECTOR 66160
+#define ZCOMP_CTX_GUEST_FS_SELECTOR 66162
 
 #ifndef __ASSEMBLER__
 #include <cstddef>
@@ -37,7 +39,7 @@ struct alignas(16) Execution_context {
     alignas(16) unsigned char stack[65536]{};
     // GS:0のUTCB取得ABIを保ちつつ、libpthread所有のUTCB.userを変更せず入口を選ぶ。
     // PID=0は通常経路への復帰要求。fork先には親の入口をコピーせず、新PIDで初期化する。
-    uintptr_t anchor[6]{};
+    uintptr_t anchor[8]{};
     // GDTの登録はnative Thread固有。fork先や共有VMのworkerへ親の値をコピーしない。
     uint16_t native_fs_selector = 0;
     uint16_t guest_fs_selector = 0;

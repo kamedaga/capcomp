@@ -49,9 +49,14 @@ make l4re-build
 make check-l4re-zcomp
 L4RE_CASE=busybox make check-l4re-zcomp
 L4RE_CASE=sqlite make check-l4re-zcomp
+L4RE_CASE=shell make check-l4re-zcomp
+L4RE_CASE=dash make check-l4re-zcomp
+L4RE_CASE=exec make check-l4re-zcomp
 ```
 
 通常12ケース、BusyBox 7ケース、SQLite 2ケースを実行する。各コマンドの`PASS`を確認する。
+`shell`は行入力・パイプ・リダイレクト・Ctrl-C／Ctrl-Zとjob control、`exec`は状態の引き継ぎ・パイプの端点・失敗時の継続を確認する。
+`dash`は同じシェル試験をAlpine配布版dashで実行する。
 TCGは`L4RE_ACCEL=tcg`を付ける。ケースの説明は[tests/l4re/README.md](../tests/l4re/README.md)を参照。
 
 ## 性能

@@ -8,7 +8,8 @@
 namespace Zcomp {
 namespace {
 // nativeライブラリの先頭slotと競合しないよう、入口は後半2個を専有する。
-constexpr unsigned Gdt_first = 2;
+constexpr unsigned Native_gdt_slot = 2;
+constexpr unsigned Guest_gdt_slot = Native_gdt_slot + 1;
 
 uint64_t tls_descriptor(uintptr_t base)
 {
@@ -22,8 +23,9 @@ long set_guest_fs(Execution_context &context, uintptr_t base)
     if (context.native_fs_selector && base <= UINT32_MAX) {
         uint64_t descriptor = tls_descriptor(base);
         long result = fiasco_gdt_set(L4_INVALID_CAP, &descriptor, sizeof(descriptor),
-                                    Gdt_first + 1, l4_utcb());
-        if (result < 0) return -EIO;
+                                    Guest_gdt_slot, l4_utcb());
+        if (result < 0)
+            return -EIO;
         selector = static_cast<uint16_t>(result);
     }
     // 4 GiB以上の基点も受理し、その場合だけ従来の64-bit APIへ戻す。
@@ -32,6 +34,25 @@ long set_guest_fs(Execution_context &context, uintptr_t base)
     context.guest_fs_selector = selector;
     return 0;
 }
+
+void prepare_fs_selectors(Execution_context &context, l4_utcb_t *utcb)
+{
+    context.native_fs_selector = 0;
+    context.guest_fs_selector = 0;
+    // 非ゼロselectorのnative TLSは既存GDTの利用者とみなし、登録を上書きしない。
+    if (context.original_fs_selector || context.native_fs > UINT32_MAX)
+        return;
+    uint64_t descriptors[] = {tls_descriptor(context.native_fs), tls_descriptor(0)};
+    long selector = fiasco_gdt_set(L4_INVALID_CAP, descriptors, sizeof(descriptors),
+                                   Native_gdt_slot, utcb);
+    if (selector < 0)
+        return;
+    context.native_fs_selector = static_cast<uint16_t>(selector);
+    if (set_guest_fs(context, context.guest_fs) < 0) {
+        context.native_fs_selector = 0;
+        context.guest_fs_selector = 0;
+    }
+}
 }
 
 void bind_execution(Execution_context &context)
@@ -39,22 +60,13 @@ void bind_execution(Execution_context &context)
     auto utcb = l4_utcb();
     __asm__ volatile("mov %%fs:0,%0; mov %%fs,%1"
                      : "=r"(context.native_fs), "=r"(context.original_fs_selector));
-    context.native_fs_selector = context.guest_fs_selector = 0;
-    // 非ゼロselectorのnative TLSは既存GDTの利用者とみなし、登録を上書きしない。
-    if (!context.original_fs_selector && context.native_fs <= UINT32_MAX) {
-        uint64_t descriptors[] = {tls_descriptor(context.native_fs), tls_descriptor(0)};
-        long selector = fiasco_gdt_set(L4_INVALID_CAP, descriptors, sizeof(descriptors), Gdt_first, utcb);
-        if (selector >= 0) {
-            context.native_fs_selector = static_cast<uint16_t>(selector);
-            if (set_guest_fs(context, context.guest_fs) < 0)
-                context.native_fs_selector = context.guest_fs_selector = 0;
-        }
-    }
+    prepare_fs_selectors(context, utcb);
     context.anchor[0] = reinterpret_cast<uintptr_t>(utcb);
     context.anchor[1] = reinterpret_cast<uintptr_t>(&context);
     long result = fiasco_amd64_set_segment_base(L4_INVALID_CAP, L4_AMD64_SEGMENT_GS,
         reinterpret_cast<uintptr_t>(context.anchor), utcb);
-    if (result < 0) fail("Cannot bind the per-thread syscall entry", result);
+    if (result < 0)
+        fail("Cannot bind the per-thread syscall entry", result);
     // 初期化途中のworkerも生成元から見えるため、UTCBとGSの準備後にだけ操作先を公開する。
     __atomic_store_n(&context.thread->native_thread, pthread_l4_cap(pthread_self()), __ATOMIC_RELEASE);
 }
@@ -72,10 +84,12 @@ void unbind_execution()
         __builtin_trap();
     // Fiasco amd64の標準GS基点はMR領域直後のutcb_addr。Thread_stateを破棄する前に戻す。
     auto native_anchor = reinterpret_cast<uintptr_t *>(utcb) + L4_UTCB_GENERIC_DATA_SIZE;
-    if (*native_anchor != reinterpret_cast<uintptr_t>(utcb)) fail("Invalid native UTCB anchor");
+    if (*native_anchor != reinterpret_cast<uintptr_t>(utcb))
+        fail("Invalid native UTCB anchor");
     long result = fiasco_amd64_set_segment_base(L4_INVALID_CAP, L4_AMD64_SEGMENT_GS,
         reinterpret_cast<uintptr_t>(native_anchor), utcb);
-    if (result < 0) fail("Cannot restore the native UTCB anchor", result);
+    if (result < 0)
+        fail("Cannot restore the native UTCB anchor", result);
 }
 
 extern "C" long zcomp_set_fs(uintptr_t base)
