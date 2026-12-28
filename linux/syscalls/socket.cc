@@ -1,0 +1,1000 @@
+#include "identity.h"
+#include "socket.h"
+#include "socket_namespace.h"
+#include "lifecycle.h"
+#include <l4/re/env>
+#include <l4/sys/ipc.h>
+#include <pthread-l4.h>
+#include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cstring>
+#include <fcntl.h>
+
+namespace Capcomp {
+namespace {
+constexpr unsigned Msg_dontwait = 0x40;
+constexpr unsigned Msg_nosignal = 0x4000;
+constexpr unsigned Msg_cmsg_cloexec = 0x40000000;
+constexpr unsigned Msg_ctrunc = 8;
+constexpr unsigned Msg_trunc = 0x20;
+constexpr long Rights_protocol = 0x5a50;
+constexpr long Route_protocol = 0x5a54;
+constexpr unsigned Max_vectors = 1024;
+
+struct Message {
+    uint64_t name;
+    uint32_t name_length, padding;
+    uint64_t vectors, vector_count, control, control_length;
+    uint32_t flags, padding2;
+};
+struct Control_message {
+    uint64_t length;
+    int32_t level, type;
+};
+static_assert(sizeof(Message) == 56 && sizeof(Control_message) == 16, "Linux x86-64 socket ABI");
+
+class Socket_lock {
+    Socket_pair &socket;
+public:
+    explicit Socket_lock(Socket_pair &pair) : socket(pair)
+    {
+        for (unsigned attempts = 0;; ++attempts) {
+            uint32_t owner = 0;
+            if (__atomic_compare_exchange_n(&socket.state().locked, &owner, socket.owner(), false,
+                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                break;
+            if (!socket.owner_id && owner < Page_size * 8 && socket.family->task_dead(owner)
+                && __atomic_compare_exchange_n(&socket.state().locked, &owner, socket.owner(), false,
+                                               __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                break;
+            if (attempts < 128)
+                asm volatile("pause");
+            else {
+                // 低優先度のlock保持者も進めるよう、競合が長引いた場合だけ休む。
+                timespec delay{0, 100000};
+                nanosleep(&delay, nullptr);
+            }
+        }
+    }
+    ~Socket_lock() { __atomic_store_n(&socket.state().locked, 0, __ATOMIC_RELEASE); }
+};
+
+bool live(Socket_pair &socket, uint32_t pid)
+{
+    return pid && (socket.owner_id || (pid < Page_size * 8 && !socket.family->task_dead(pid)));
+}
+
+// SCM_RIGHTSを受け取るTaskを特定する。複数Taskが同じ端点を保持する場合は配送先が未確定。
+uint32_t recipient(Socket_pair &socket, unsigned side)
+{
+    uint32_t pid = 0;
+    for (auto const &owner : socket.state().owners) {
+        if (!owner.refs[side] || !live(socket, owner.pid))
+            continue;
+        if (pid && pid != owner.pid)
+            return UINT32_MAX;
+        pid = owner.pid;
+    }
+    return pid;
+}
+
+std::vector<std::weak_ptr<Socket_pair>> sockets;
+uint32_t next_socket = 1;
+pthread_t receiver_thread;
+L4::Cap<L4::Thread> receiver;
+bool receiver_started = false, receiver_stopping = false;
+
+std::shared_ptr<Socket_pair> find_socket(uint64_t id)
+{
+    for (auto it = sockets.begin(); it != sockets.end();) {
+        auto socket = it->lock();
+        if (!socket)
+            it = sockets.erase(it);
+        else if (socket->id == id)
+            return socket;
+        else
+            ++it;
+    }
+    return {};
+}
+
+// 他方の端点に、新たに受信可能になった子の配送先を通知する。
+long add_peer_route(Socket_pair &socket, uint32_t peer, Transfer_caps &caps)
+{
+    auto side = socket.owner_id & 3;
+    if ((side != 1 && side != 2) || (peer & 3) != 3 - side) return -EINVAL;
+    Socket_lock lock(socket);
+    auto active = [&](uint32_t id) {
+        for (auto const &owner : socket.state().owners)
+            if (owner.pid == id && owner.refs[2 - side]) return true;
+        return false;
+    };
+    if (!active(peer)) return -ENOENT;
+    auto &routes = socket.routes;
+    routes.erase(std::remove_if(routes.begin(), routes.end(),
+        [&](auto const &entry) { return !active(entry.pid); }), routes.end());
+    for (auto const &route : routes)
+        if (route.pid == peer) return -EEXIST;
+    routes.push_back({peer, L4Re::Util::Unique_cap<L4::Ipc_gate>(
+        L4::Cap<L4::Ipc_gate>(caps[0].release().cap()))});
+    return 0;
+}
+
+long accept_rights(Socket_pair &socket, l4_umword_t const *words, size_t count, Transfer_caps &caps)
+{
+    unsigned side = words[0];
+    uint64_t position = words[1];
+    if (side > 1 || !count || count > Max_transferred_fds)
+        return -EINVAL;
+    {
+        Socket_lock lock(socket);
+        auto &ring = socket.state().rings[side ^ 1];
+        if (!ring.pending || ring.recipient != socket.owner() || (socket.packet() ? ring.next_packet : ring.written) != position
+            || ring.mark_count >= Socket_pair::Max_messages || recipient(socket, side) != socket.owner())
+            return -EINVAL;
+    }
+    Socket_pair::Received message{side, position, {}};
+    long result = decode_fds(words + 2, count, caps, 0,
+                             socket.owner_id ? nullptr : socket.family, message.files,
+                             socket.owner_id ? Fd_transport::Independent : Fd_transport::Family);
+    if (result < 0)
+        return result;
+    // 送信側のIPCが途中で失敗した位置を再利用した場合、古い受領capを残さない。
+    socket.received.erase(std::remove_if(socket.received.begin(), socket.received.end(), [&](auto const &entry) {
+        return entry.side == side && entry.position == position;
+    }), socket.received.end());
+    socket.received.push_back(std::move(message));
+    return 0;
+}
+
+void *receive_rights(void *)
+{
+    runtime_lock();
+    receiver = L4::Cap<L4::Thread>(pthread_l4_cap(pthread_self()));
+    runtime_notify();
+    runtime_unlock();
+    for (;;) {
+        Transfer_caps caps;
+        for (size_t i = 0; i < caps.size(); ++i) {
+            caps[i] = L4Re::Util::make_unique_cap<void>();
+            if (!caps[i].is_valid())
+                fail("Cannot allocate socket receive slots");
+        }
+        // cap allocatorの内部IPCが受信bufferを上書きする可能性があるため、割当後に設定する。
+        auto br = l4_utcb_br();
+        br->bdr = 0;
+        for (size_t i = 0; i < caps.size(); ++i)
+            br->br[i] = caps[i].get().cap() | L4_RCV_ITEM_SINGLE_CAP;
+        br->br[caps.size()] = 0;
+        l4_umword_t label = 0;
+        auto tag = l4_ipc_wait(l4_utcb(), &label, L4_IPC_NEVER);
+        l4_umword_t words[L4_UTCB_GENERIC_DATA_SIZE];
+        std::memcpy(words, l4_utcb_mr()->mr, sizeof(words));
+        runtime_lock();
+        if (receiver_stopping) {
+            runtime_unlock();
+            return nullptr;
+        }
+        if (!l4_msgtag_has_error(tag)) {
+            long result = -EINVAL;
+            L4::Cap<L4::Ipc_gate> reply_gate;
+            auto socket = find_socket(label & ~3ULL);
+            size_t items = l4_msgtag_items(tag);
+            unsigned words_count = l4_msgtag_words(tag);
+            if (socket && l4_msgtag_label(tag) == Rights_protocol && words_count >= 2 && !((words_count - 2) % Fd_words)) {
+                size_t count = (words_count - 2) / Fd_words;
+                if (count && count <= Max_transferred_fds && items <= caps.size()
+                    && items == fd_cap_count(words + 2, count))
+                    result = accept_rights(*socket, words, count, caps);
+            }
+            else if (socket && l4_msgtag_label(tag) == Route_protocol && words_count == 1 && items == 1)
+                result = add_peer_route(*socket, words[0], caps);
+            else if (l4_msgtag_label(tag) == Connect_protocol || l4_msgtag_label(tag) == Datagram_protocol
+                     || l4_msgtag_label(tag) == Socket_type_protocol)
+                result = named_socket_ipc(label & ~3ULL, tag, words, caps, reply_gate);
+            auto mr = l4_utcb_mr()->mr;
+            mr[0] = result;
+            unsigned items_out = 0;
+            if (result >= 0 && reply_gate.is_valid()) {
+                mr[1] = l4_map_obj_control(0, L4_MAP_ITEM_MAP);
+                mr[2] = reply_gate.fpage(L4_CAP_FPAGE_RS).raw;
+                items_out = 1;
+            }
+            l4_ipc_reply(L4_INVALID_CAP, l4_utcb(), l4_msgtag(0, 1, items_out, 0), L4_IPC_NEVER);
+        }
+        runtime_unlock();
+    }
+}
+
+long start_receiver()
+{
+    if (!receiver_started) {
+        long result = create_native_thread(&receiver_thread, receive_rights, nullptr);
+        if (result < 0)
+            return result;
+        receiver_started = true;
+    }
+    while (!receiver.is_valid())
+        runtime_wait();
+    return 0;
+}
+
+long ensure_gate(Socket_pair &socket)
+{
+    if (socket.local_gate.is_valid())
+        return 0;
+    long result = start_receiver();
+    if (result < 0)
+        return result;
+    auto gate = L4Re::Util::make_unique_cap<L4::Ipc_gate>();
+    if (!gate.is_valid())
+        return -ENOMEM;
+    result = l4_error(L4Re::Env::env()->factory()->create_gate(gate.get(), receiver, socket.id));
+    if (result < 0)
+        return result;
+    socket.local_gate = std::move(gate);
+    return 0;
+}
+
+long forward_rights(Socket_pair &socket, uint32_t pid, unsigned side, uint64_t position,
+                    std::vector<std::shared_ptr<File_description>> const &files,
+                    L4::Cap<L4Re::Mem_alloc> memory)
+{
+    if (pid == socket.owner()) {
+        socket.received.erase(std::remove_if(socket.received.begin(), socket.received.end(), [&](auto const &entry) {
+            return entry.side == side && entry.position == position;
+        }), socket.received.end());
+        socket.received.push_back({side, position, files});
+        return 0;
+    }
+    auto route = std::find_if(socket.routes.begin(), socket.routes.end(),
+                              [&](auto const &entry) { return entry.pid == pid; });
+    if (route == socket.routes.end())
+        return -EOPNOTSUPP;
+    size_t caps = fd_cap_count(files);
+    if (caps > Max_transfer_caps || 2 + Fd_words * files.size() + 2 * caps > L4_UTCB_GENERIC_DATA_SIZE)
+        return -EMSGSIZE;
+    long prepared = prepare_fd_transfer(files, memory, socket.owner_id ? Fd_transport::Independent : Fd_transport::Family);
+    if (prepared < 0)
+        return prepared;
+    auto gate = route->gate.get();
+    runtime_unlock();
+    auto mr = l4_utcb_mr()->mr;
+    mr[0] = side;
+    mr[1] = position;
+    encode_fds(mr + 2, files);
+    auto tag = l4_msgtag(Rights_protocol, 2 + Fd_words * files.size(), 0, 0);
+    append_fd_caps(mr, tag, files);
+    tag = l4_ipc_call(gate.cap(), l4_utcb(), tag,
+                      l4_timeout(l4_timeout_from_us(1000000), l4_timeout_from_us(1000000)));
+    long result = l4_msgtag_has_error(tag) ? -EIO : static_cast<long>(l4_utcb_mr()->mr[0]);
+    runtime_lock();
+    return result;
+}
+
+void copy_data(Socket_pair::Ring &ring, Io_vector const *vectors, size_t count, size_t bytes, bool write)
+{
+    size_t offset = (write ? ring.written : ring.read) % Socket_pair::Capacity;
+    for (size_t i = 0; i < count && bytes; ++i) {
+        size_t left = std::min<size_t>(vectors[i].size, bytes);
+        size_t done = 0;
+        while (left) {
+            size_t chunk = std::min(left, Socket_pair::Capacity - offset);
+            auto guest = reinterpret_cast<void *>(vectors[i].base + done);
+            if (write)
+                std::memcpy(ring.data + offset, guest, chunk);
+            else
+                std::memcpy(guest, ring.data + offset, chunk);
+            offset = (offset + chunk) % Socket_pair::Capacity;
+            done += chunk;
+            left -= chunk;
+            bytes -= chunk;
+        }
+    }
+}
+
+// SCM_CREDENTIALSを先頭に置き、残りの領域にSCM_RIGHTSを格納する。
+size_t write_credentials(Message &message, Socket_pair::Credentials sender, unsigned &flags)
+{
+    struct { Control_message header; Socket_pair::Credentials sender; uint32_t pad; } data{
+        {sizeof(Control_message) + sizeof(sender), 1, 2}, sender, 0};
+    if (message.control_length < data.header.length)
+        flags |= Msg_ctrunc;
+    if (message.control_length < sizeof(Control_message))
+        return 0;
+    size_t used = std::min<size_t>(message.control_length, sizeof(data));
+    data.header.length = std::min<uint64_t>(data.header.length, used);
+    std::memcpy(reinterpret_cast<void *>(message.control), &data, used);
+    message.control_length -= used;
+    return used;
+}
+
+void consume_rights(Thread_state &thread, Socket_pair &socket, unsigned side, uint64_t position,
+                    Message *message)
+{
+    auto found = std::find_if(socket.received.begin(), socket.received.end(), [&](auto const &entry) {
+        return entry.side == side && entry.position == position;
+    });
+    if (found == socket.received.end()) {
+        if (message) {
+            message->control_length = 0;
+            message->flags = Msg_ctrunc;
+        }
+        return;
+    }
+    if (message)
+        install_socket_rights(thread, found->files, message->control, message->control_length, message->flags);
+    socket.received.erase(found);
+}
+
+long transfer(Thread_state &thread, File_description &file, Io_vector const *vectors, size_t count,
+              size_t total, bool write, unsigned flags, Message *message,
+              std::vector<std::shared_ptr<File_description>> const &rights)
+{
+    auto socket = file.object->socket;
+    unsigned side = file.object->socket_side;
+    auto &ring = socket->state().rings[write ? side : side ^ 1];
+    bool nonblocking = (flags & Msg_dontwait) || (__atomic_load_n(&file.status_flags(), __ATOMIC_RELAXED) & O_NONBLOCK);
+    bool packet = socket->packet();
+    auto const &identity = thread.process->identity;
+    Socket_pair::Credentials sender{thread.process->pid, identity.uid.real, identity.gid.real};
+    // 起床ごとに制限時間を延ばさないよう、転送開始時に一度だけ期限を決める。
+    timespec deadline{};
+    auto endpoint = file.object->unix_socket;
+    auto timeout = endpoint ? (write ? endpoint->send_timeout_us : endpoint->receive_timeout_us) : 0;
+    if (timeout) {
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_nsec += (timeout % 1000000) * 1000;
+        deadline.tv_sec += timeout / 1000000 + deadline.tv_nsec / 1000000000;
+        deadline.tv_nsec %= 1000000000;
+    }
+    if (!total && !packet) {
+        if (message && !write) { message->control_length = 0; message->flags = 0; }
+        return 0;
+    }
+    if (write && packet && total > Socket_pair::Capacity)
+        return -EMSGSIZE;
+    for (;;) {
+        auto &space = *thread.process->address_space;
+        for (size_t i = 0; i < count; ++i)
+            if (vectors[i].size && !(write ? space.readable(vectors[i].base, vectors[i].size)
+                                         : space.writable(vectors[i].base, vectors[i].size)))
+                return -EFAULT;
+        if (message && message->control_length && !space.writable(message->control, message->control_length))
+            return -EFAULT;
+        uint32_t expected, target = 0;
+        size_t bytes = 0;
+        uint64_t position = 0;
+        bool ancillary = false, completed = false;
+        uint32_t events = 0;
+        size_t packet_size = 0;
+        {
+            Socket_lock lock(*socket);
+            expected = __atomic_load_n(&socket->state().sequence, __ATOMIC_RELAXED);
+            auto peer = recipient(*socket, side ^ 1);
+            auto &state = socket->state();
+            if (write && (!peer || state.write_closed[side] || state.read_closed[side ^ 1])) {
+                if (!peer && socket->type == Socket_dgram)
+                    return -ECONNREFUSED;
+                if (!(flags & Msg_nosignal) && thread.process->signal_actions->entries[13].handler != 1)
+                    thread.pending_signals |= uint64_t(1) << 12;
+                return -EPIPE;
+            }
+            uint64_t written = ring.written, read = ring.read;
+            size_t marks = ring.mark_count;
+            if (written < read || written - read > Socket_pair::Capacity
+                || marks > Socket_pair::Max_messages)
+                return -EIO;
+            if (ring.pending && !live(*socket, ring.pending))
+                ring.pending = 0;
+            size_t used = written - read;
+            if (write && !ring.pending && ((!packet && rights.empty()) || marks < Socket_pair::Max_messages)) {
+                size_t available = Socket_pair::Capacity - used;
+                bytes = std::min(total, available);
+                completed = packet ? total <= available : bytes != 0;
+                if (completed && !rights.empty()) {
+                    if (peer == UINT32_MAX)
+                        return -EOPNOTSUPP;
+                    target = peer;
+                    position = packet ? ring.next_packet : written;
+                    ring.pending = socket->owner();
+                    ring.recipient = peer;
+                } else if (completed) {
+                    copy_data(ring, vectors, count, bytes, true);
+                    if (endpoint && endpoint->protocol) {
+                        long error = endpoint->protocol->send(ring, bytes);
+                        if (error < 0) return error;
+                    }
+                    if (packet) {
+                        ring.marks[marks] = {written, written + bytes, ring.next_packet++, false, sender};
+                        ring.mark_count = marks + 1;
+                    }
+                    ring.written += bytes;
+                }
+            } else if (!write && (packet ? marks != 0 : used != 0)) {
+                bytes = std::min(total, used);
+                if (packet) {
+                    auto mark = ring.marks[0];
+                    if (mark.begin != read || mark.end < read || mark.end > written)
+                        return -EIO;
+                    packet_size = mark.end - read;
+                    bytes = std::min(total, packet_size);
+                    ancillary = mark.rights;
+                    sender = mark.sender;
+                    position = mark.id;
+                    std::memmove(ring.marks, ring.marks + 1, (marks - 1) * sizeof(mark));
+                    ring.mark_count = marks - 1;
+                } else if (marks && ring.marks[0].begin < read + bytes) {
+                    auto mark = ring.marks[0];
+                    if (mark.begin > read)
+                        bytes = mark.begin - read;
+                    else {
+                        ancillary = true;
+                        position = mark.begin;
+                        if (mark.end <= read || mark.end > written)
+                            return -EIO;
+                        bytes = std::min<uint64_t>(bytes, mark.end - read);
+                        std::memmove(ring.marks, ring.marks + 1, (marks - 1) * sizeof(mark));
+                        ring.mark_count = marks - 1;
+                    }
+                }
+                if (endpoint && endpoint->protocol) {
+                    long error = endpoint->protocol->receive(ring, bytes);
+                    if (error < 0) return error;
+                }
+                copy_data(ring, vectors, count, bytes, false);
+                ring.read += packet ? packet_size : bytes;
+                // 受信でpacketを消費したか、送信側の満杯状態・残データを解消した場合に出力を通知する。
+                if (packet || used == Socket_pair::Capacity || ring.read == ring.written)
+                    events = Ready_write;
+                completed = true;
+            } else if (!write && (!peer || state.read_closed[side] || state.write_closed[side ^ 1])) {
+                if (message) { message->control_length = 0; message->flags = 0; }
+                return 0;
+            }
+        }
+        if (target) {
+            // IPC中はruntime mutexを外すため、通知に付随するデータは先にnative側へ退避する。
+            unsigned char payload[Socket_pair::Capacity];
+            size_t copied = 0;
+            for (size_t i = 0; i < count && copied < bytes; ++i) {
+                size_t chunk = std::min<size_t>(vectors[i].size, bytes - copied);
+                std::memcpy(payload + copied, reinterpret_cast<void const *>(vectors[i].base), chunk);
+                copied += chunk;
+            }
+            Io_vector data{reinterpret_cast<uintptr_t>(payload), bytes};
+            long result = forward_rights(*socket, target, side ^ 1, position, rights,
+                                         thread.process->address_space->memory);
+            {
+                Socket_lock lock(*socket);
+                ring.pending = 0;
+                size_t marks = ring.mark_count;
+                if (result >= 0 && (marks >= Socket_pair::Max_messages
+                    || (packet ? ring.next_packet : ring.written) != position))
+                    result = -EIO;
+                if (result >= 0) {
+                    copy_data(ring, &data, 1, bytes, true);
+                    ring.marks[marks] = {ring.written, ring.written + bytes, position, true, sender};
+                    if (packet)
+                        ++ring.next_packet;
+                    ring.mark_count = marks + 1;
+                    ring.written += bytes;
+                }
+            }
+            socket->notify((result >= 0 ? Ready_read << (16 * (side ^ 1)) : 0)
+                           | (Ready_write << (16 * side)));
+            return result < 0 ? result : static_cast<long>(bytes);
+        }
+        if (completed) {
+            unsigned output_flags = 0;
+            size_t used = 0;
+            if (!write && packet && message && endpoint && endpoint->passcred) {
+                used = write_credentials(*message, sender, output_flags);
+                message->control += used;
+            }
+            if (ancillary)
+                consume_rights(thread, *socket, side, position, message);
+            else if (message && !write) {
+                message->control_length = 0;
+                message->flags = 0;
+            }
+            if (packet && !write && message) {
+                message->control -= used;
+                message->control_length += used;
+                message->flags |= output_flags;
+                if (bytes < packet_size)
+                    message->flags |= Msg_trunc;
+            }
+            socket->notify((write ? Ready_read : events) << (16 * (side ^ 1)));
+            return packet && !write && (flags & Msg_trunc) ? packet_size : bytes;
+        }
+        if (nonblocking)
+            return -EAGAIN;
+        long result = wait_shared_event(thread, socket->event, &socket->state().sequence, expected,
+                                        timeout ? &deadline : nullptr);
+        if (result == -ETIMEDOUT)
+            return -EAGAIN;
+        if (result < 0 && result != -EAGAIN)
+            return result;
+    }
+}
+}
+
+void install_socket_rights(Thread_state &thread, Transferred_fds const &files, uintptr_t control,
+                           uint64_t &length, uint32_t &flags)
+{
+    size_t capacity = length;
+    size_t count = capacity >= sizeof(Control_message) ? (capacity - sizeof(Control_message)) / sizeof(int) : 0;
+    int fds[Max_transferred_fds];
+    size_t installed = 0;
+    for (; installed < std::min(count, files.size()); ++installed) {
+        int fd = thread.files->install(files[installed], flags & Msg_cmsg_cloexec);
+        if (fd < 0)
+            break;
+        fds[installed] = fd;
+    }
+    if (installed) {
+        Control_message header{sizeof(header) + installed * sizeof(int), 1, 1};
+        std::memcpy(reinterpret_cast<void *>(control), &header, sizeof(header));
+        std::memcpy(reinterpret_cast<void *>(control + sizeof(header)), fds, installed * sizeof(int));
+        length = std::min<size_t>(capacity, (header.length + 7) & ~7ULL);
+    } else
+        length = 0;
+    flags = installed < files.size() ? Msg_ctrunc : 0;
+}
+
+uint32_t Socket_pair::owner() const { return owner_id ? owner_id : native_pid(); }
+
+uint64_t allocate_socket_id()
+{
+    return (uint64_t(native_pid()) << 32) | (uint64_t(next_socket++) << 2);
+}
+
+void register_socket_pair(std::shared_ptr<Socket_pair> const &socket)
+{
+    sockets.erase(std::remove_if(sockets.begin(), sockets.end(), [](auto const &entry) { return entry.expired(); }), sockets.end());
+    sockets.push_back(socket);
+}
+
+long create_socket_gate(L4Re::Util::Unique_cap<L4::Ipc_gate> &gate, uint64_t id)
+{
+    long result = start_receiver();
+    if (result < 0)
+        return result;
+    auto cap = L4Re::Util::make_unique_cap<L4::Ipc_gate>();
+    if (!cap.is_valid())
+        return -ENOMEM;
+    result = l4_error(L4Re::Env::env()->factory()->create_gate(cap.get(), receiver, id));
+    if (result >= 0)
+        gate = std::move(cap);
+    return result;
+}
+
+long ensure_socket_gate(Socket_pair &socket) { return ensure_gate(socket); }
+
+std::shared_ptr<File_description> make_socket_description(std::shared_ptr<Socket_pair> const &socket, unsigned side, unsigned flags)
+{
+    auto file = std::make_shared<File_object>();
+    file->kind = File_object::Kind::Socket;
+    file->socket = socket;
+    file->socket_side = side;
+    auto description = std::make_shared<File_description>();
+    description->object = std::move(file);
+    description->flags = O_RDWR | (flags & O_NONBLOCK);
+    if (socket->retain(socket->owner(), side) < 0)
+        return {};
+    description->socket_owner = socket->owner();
+    return description;
+}
+
+void Socket_pair::notify(uint32_t events)
+{
+    __atomic_add_fetch(&state().sequence, 1, __ATOMIC_RELEASE);
+    readiness.notify(events);
+    wake_shared_event(family.get(), event);
+}
+
+long Socket_pair::retain(uint32_t pid, unsigned side)
+{
+    Socket_lock lock(*this);
+    Owner *available = nullptr;
+    for (auto &owner : state().owners) {
+        if (owner.pid == pid) {
+            ++owner.refs[side];
+            return 0;
+        }
+        if (!live(*this, owner.pid) || (!owner.refs[0] && !owner.refs[1]))
+            available = &owner;
+    }
+    if (!available)
+        return -EMFILE;
+    *available = {pid, {0, 0}};
+    available->refs[side] = 1;
+    return 0;
+}
+
+void Socket_pair::release(uint32_t pid, unsigned side)
+{
+    bool last = true;
+    bool closed;
+    {
+        Socket_lock lock(*this);
+        for (auto &owner : state().owners)
+            if (owner.pid == pid && owner.refs[side]) {
+                --owner.refs[side];
+                last = !owner.refs[side];
+                break;
+            }
+        closed = !recipient(*this, side);
+    }
+    if (last)
+        received.erase(std::remove_if(received.begin(), received.end(), [&](auto const &entry) {
+            return entry.side == side;
+        }), received.end());
+    notify(closed ? Ready_closed << (16 * (side ^ 1)) : 0);
+}
+
+long snapshot_socket(Socket_pair &socket, Native_task &child, Socket_snapshot &record)
+{
+    uint32_t peer = 0;
+    {
+        Socket_lock lock(socket);
+        if (socket.owner_id) peer = recipient(socket, 2 - (socket.owner_id & 3));
+        for (auto const &ring : socket.state().rings)
+            if (ring.pending || ring.mark_count > Socket_pair::Max_messages
+                || std::any_of(ring.marks, ring.marks + ring.mark_count, [](auto const &mark) { return mark.rights; }))
+                return -EOPNOTSUPP;
+    }
+    long result = socket.event.prepare();
+    if (result < 0)
+        return result;
+    result = ensure_gate(socket);
+    if (result < 0)
+        return result;
+    auto gate = L4Re::Util::make_unique_cap<L4::Ipc_gate>();
+    if (!gate.is_valid())
+        return -ENOMEM;
+    auto env = L4Re::Env::env();
+    result = l4_error(env->factory()->create_gate(gate.get(), L4::Cap<L4::Thread>(), socket.id));
+    if (result < 0)
+        return result;
+    // 子自身のgateだけにbind権限を渡す。通常のRWS転送はgateのserver属性を落とす。
+    record.local_gate = child.next_cap;
+    child.next_cap += L4_CAP_OFFSET;
+    result = l4_error(child.task->map(env->task(), gate.get().fpage(L4_CAP_FPAGE_RWS),
+        L4::Cap<void>(record.local_gate).snd_base() | L4_FPAGE_C_IPCGATE_SVR));
+    if (result < 0)
+        return result;
+    L4Re::Util::Unique_cap<L4::Ipc_gate> route;
+    if (socket.owner_id) {
+        socket.family = child.family;
+        record.owner_id = socket.child_owner(child.pid);
+        record.peer_pid = 0;
+        // 通常のデータは共有リングだけで流れる。SCM_RIGHTSは相手を一意に決定できる時だけ転送する。
+        for (auto const &destination : socket.routes)
+            if (destination.pid == peer) {
+                result = child.add_cap(destination.gate.get(), L4_CAP_FPAGE_RS, &record.peer_gate);
+                if (result < 0) return result;
+                record.peer_pid = peer;
+                break;
+            }
+    } else {
+        route = L4Re::Util::make_unique_cap<L4::Ipc_gate>();
+        if (!route.is_valid()) return -ENOMEM;
+        result = l4_error(env->task()->map(env->task(), gate.get().fpage(L4_CAP_FPAGE_RS), route.get().snd_base()));
+        if (result < 0) return result;
+        record.owner_id = 0;
+        record.peer_pid = native_pid();
+        result = child.add_cap(socket.local_gate.get(), L4_CAP_FPAGE_RS, &record.peer_gate);
+        if (result < 0) return result;
+    }
+    result = child.add_cap(socket.page.cap.get(), L4_CAP_FPAGE_RW, &record.page);
+    if (result < 0)
+        return result;
+    result = child.add_cap(socket.event.page.cap.get(), L4_CAP_FPAGE_RW, &record.event);
+    if (result < 0)
+        return result;
+    for (size_t i = 0; i < socket.event.slots; ++i) {
+        l4_cap_idx_t slot;
+        result = child.add_cap(socket.event.semaphores[i].get(), L4_CAP_FPAGE_RWS, &slot);
+        if (result < 0)
+            return result;
+        if (!i)
+            record.semaphores = slot;
+    }
+    result = export_readiness(socket.readiness, child, record.readiness);
+    if (result < 0)
+        return result;
+    record.id = socket.id;
+    record.type = socket.type;
+    if (!socket.owner_id) socket.routes.push_back({child.pid, std::move(route)});
+    return 0;
+}
+
+std::shared_ptr<Socket_pair> restore_socket(Process_state &process, Socket_snapshot const &record)
+{
+    if (auto existing = find_socket(record.id))
+        return existing;
+    auto socket = std::make_shared<Socket_pair>();
+    socket->id = record.id;
+    socket->type = record.type;
+    socket->owner_id = socket->event.owner_id = record.owner_id;
+    if (record.owner_id) socket->event.slots = Connection_waiters;
+    socket->family = process.family;
+    socket->page.cap = L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(record.page));
+    socket->event.page.cap = L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(record.event));
+    if (socket->page.attach(Socket_pair::Bytes, L4Re::Rm::F::RW) < 0
+        || socket->event.page.attach(Page_size, L4Re::Rm::F::RW) < 0)
+        fail("Cannot restore socket buffers");
+    socket->readiness.restore(socket->state().readiness, import_readiness(record.readiness));
+    for (size_t i = 0; i < socket->event.slots; ++i)
+        socket->event.semaphores[i] = L4Re::Util::Unique_cap<L4::Semaphore>(
+            L4::Cap<L4::Semaphore>(record.semaphores + i * L4_CAP_OFFSET));
+    socket->local_gate = L4Re::Util::Unique_cap<L4::Ipc_gate>(L4::Cap<L4::Ipc_gate>(record.local_gate));
+    if (record.peer_pid) socket->routes.push_back({record.peer_pid, L4Re::Util::Unique_cap<L4::Ipc_gate>(L4::Cap<L4::Ipc_gate>(record.peer_gate))});
+    runtime_lock();
+    sockets.push_back(socket);
+    if (start_receiver() < 0)
+        fail("Cannot start socket receiver");
+    if (l4_error(socket->local_gate->bind_thread(L4::Ipc::make_cap(receiver, L4_CAP_FPAGE_RWS), socket->id)) < 0)
+        fail("Cannot bind socket receiver");
+    runtime_unlock();
+    if (record.owner_id && record.peer_pid) {
+        auto mr = l4_utcb_mr()->mr;
+        mr[0] = record.owner_id;
+        mr[1] = l4_map_obj_control(0, L4_MAP_ITEM_MAP);
+        mr[2] = socket->local_gate.get().fpage(L4_CAP_FPAGE_RS).raw;
+        // 相手が並行してcloseしても共有データの読取りとEOFは有効。
+        auto timeout = l4_timeout_from_us(500000);
+        l4_ipc_call(record.peer_gate, l4_utcb(), l4_msgtag(Route_protocol, 1, 1, 0), l4_timeout(timeout, timeout));
+    }
+    return socket;
+}
+
+long create_socketpair(Thread_state &thread, Registers const &r)
+{
+    if (r.rdi != 1)
+        return -EAFNOSUPPORT;
+    uint64_t type = r.rsi & ~uint64_t(O_NONBLOCK | O_CLOEXEC);
+    if ((type != Socket_stream && type != Socket_dgram && type != Socket_seqpacket) || r.rdx)
+        return -EPROTONOSUPPORT;
+    if (!thread.process->address_space->writable(r.r10, 2 * sizeof(int)))
+        return -EFAULT;
+    unsigned fds[2];
+    if (!thread.files->find_free_fds(fds, 2))
+        return -EMFILE;
+    auto memory = thread.process->address_space->memory;
+    if (!memory.is_valid())
+        return -EACCES;
+    long result = ensure_family(*thread.process);
+    if (result < 0)
+        return result;
+    auto socket = std::make_shared<Socket_pair>();
+    socket->id = allocate_socket_id();
+    socket->type = type;
+    socket->family = thread.process->family;
+    if (socket->page.allocate(Socket_pair::Bytes, memory) < 0 || socket->event.page.allocate(Page_size, memory) < 0)
+        return -ENOMEM;
+    socket->readiness.attach(socket->state().readiness);
+    register_socket_pair(socket);
+    for (unsigned side = 0; side < 2; ++side)
+        thread.files->replace(fds[side], make_socket_description(socket, side, r.rsi), bool(r.rsi & O_CLOEXEC));
+    std::memcpy(reinterpret_cast<void *>(r.r10), fds, sizeof(fds));
+    return 0;
+}
+
+long transfer_socket(Thread_state &thread, File_description &file, Io_vector const *vectors,
+                     size_t count, size_t total, bool write)
+{
+    return transfer_socket_flags(thread, file, vectors, count, total, write, 0);
+}
+
+long transfer_socket_flags(Thread_state &thread, File_description &file, Io_vector const *vectors,
+                           size_t count, size_t total, bool write, unsigned flags)
+{
+    if (!file.object->socket)
+        return named_socket_io(thread, file, vectors, count, total, write, flags, nullptr, nullptr, nullptr);
+    return transfer(thread, file, vectors, count, total, write, flags, nullptr, {});
+}
+
+long socket_message(Thread_state &thread, Registers const &r, bool write)
+{
+    auto description = thread.files->share(r.rdi);
+    if (!description)
+        return -EBADF;
+    if (description->object->kind != File_object::Kind::Socket)
+        return -ENOTSOCK;
+    // libbaseは受信にもMSG_NOSIGNALとMSG_CTRUNCを渡す。実際の切捨ては受信結果で報告する。
+    if (r.rdx & ~uint64_t(Msg_dontwait | Msg_nosignal | (write ? 0 : (Msg_cmsg_cloexec | Msg_trunc | Msg_ctrunc))))
+        return -EOPNOTSUPP;
+    auto &space = *thread.process->address_space;
+    if (!space.readable(r.rsi, sizeof(Message)) || (!write && !space.writable(r.rsi, sizeof(Message))))
+        return -EFAULT;
+    Message message;
+    std::memcpy(&message, reinterpret_cast<void const *>(r.rsi), sizeof(message));
+    Unix_address address;
+    bool named = !description->object->socket;
+    if (write && message.name && message.name_length) {
+        if (!named)
+            return -EISCONN;
+        long result = read_unix_address(space, message.name, message.name_length, address);
+        if (result < 0)
+            return result;
+    } else if (!write && message.name && message.name_length
+               && !space.writable(message.name, std::min<uint32_t>(message.name_length, 110)))
+        return -EFAULT;
+    if (message.vector_count > Max_vectors)
+        return -EMSGSIZE;
+    if (message.vector_count && !space.readable(message.vectors, message.vector_count * sizeof(Io_vector)))
+        return -EFAULT;
+    std::array<Io_vector, Max_vectors> vectors;
+    if (message.vector_count)
+        std::memcpy(vectors.data(), reinterpret_cast<void const *>(message.vectors), message.vector_count * sizeof(Io_vector));
+    size_t total = 0;
+    for (size_t i = 0; i < message.vector_count; ++i) {
+        auto &v = vectors[i];
+        if (v.size > size_t(LONG_MAX) - total)
+            return -EINVAL;
+        if (v.size && !(write ? space.readable(v.base, v.size) : space.writable(v.base, v.size)))
+            return -EFAULT;
+        total += v.size;
+    }
+    std::vector<std::shared_ptr<File_description>> rights;
+    if (message.control_length) {
+        if (!(write ? space.readable(message.control, message.control_length)
+                    : space.writable(message.control, message.control_length)))
+            return -EFAULT;
+        if (write) {
+            if (message.control_length < sizeof(Control_message))
+                return -EINVAL;
+            Control_message header;
+            std::memcpy(&header, reinterpret_cast<void const *>(message.control), sizeof(header));
+            if (header.level != 1 || header.type != 1 || header.length < sizeof(header)
+                || header.length > message.control_length || (header.length - sizeof(header)) % sizeof(int)
+                || message.control_length > ((header.length + 7) & ~7ULL))
+                return -EINVAL;
+            size_t count = (header.length - sizeof(header)) / sizeof(int);
+            if (count > Max_transferred_fds)
+                return -EMSGSIZE;
+            for (size_t i = 0; i < count; ++i) {
+                int fd;
+                std::memcpy(&fd, reinterpret_cast<void const *>(message.control + sizeof(header) + i * sizeof(fd)), sizeof(fd));
+                if (fd < 0 || !thread.files->get(fd))
+                    return -EBADF;
+                auto file = thread.files->share(fd);
+                if (file->object->socket)
+                    return -EOPNOTSUPP;
+                rights.push_back(file);
+            }
+            if (!total && !rights.empty() && !named && !description->object->socket->packet())
+                return -EINVAL;
+        }
+    }
+    message.flags = r.rdx;
+    long result;
+    if (named) {
+        Transferred_fds received;
+        uint32_t sender = 0;
+        unsigned output_flags = 0;
+        result = named_socket_io(thread, *description, vectors.data(), message.vector_count, total, write, r.rdx,
+                                write && message.name && message.name_length ? &address : nullptr,
+                                write ? nullptr : &address, &output_flags, write ? &rights : &received, &sender);
+        if (!write && result >= 0) {
+            if (message.control_length && !space.writable(message.control, message.control_length))
+                return -EFAULT;
+            size_t used = 0;
+            if (description->object->unix_socket->passcred)
+                used = write_credentials(message, {sender, Guest_uid, Guest_gid}, output_flags);
+            if (received.empty()) {
+                message.control_length = 0;
+                message.flags = 0;
+            } else
+                install_socket_rights(thread, received, message.control + used, message.control_length, message.flags);
+            message.control_length += used;
+            message.flags |= output_flags;
+        }
+    } else {
+        result = transfer(thread, *description, vectors.data(), message.vector_count, total, write, r.rdx,
+                          write ? nullptr : &message, rights);
+        if (!write && description->object->unix_socket)
+            address = description->object->unix_socket->peer;
+    }
+    if (result >= 0 && !write) {
+        if (!space.writable(r.rsi, sizeof(Message)))
+            return -EFAULT;
+        if (message.name) {
+            uint32_t length;
+            long error = write_unix_address(space, message.name, message.name_length, address, length, true);
+            if (error < 0)
+                return error;
+            message.name_length = length;
+        } else
+            message.name_length = 0;
+        std::memcpy(reinterpret_cast<void *>(r.rsi), &message, sizeof(message));
+    }
+    return result;
+}
+
+long shutdown_socket(Thread_state &thread, Registers const &r)
+{
+    auto file = r.rdi < Max_fds ? thread.files->get(r.rdi) : nullptr;
+    if (!file)
+        return -EBADF;
+    if (file->object->kind != File_object::Kind::Socket)
+        return -ENOTSOCK;
+    if (r.rsi > 2)
+        return -EINVAL;
+    auto socket = file->object->socket;
+    if (!socket) {
+        auto endpoint = file->object->unix_socket;
+        return endpoint && !endpoint->peer.empty() ? -EOPNOTSUPP : -ENOTCONN;
+    }
+    // dup・fork後も端点ごとに方向を閉じる。送信済みのデータはEOFより先に読ませる。
+    unsigned side = file->object->socket_side;
+    {
+        Socket_lock lock(*socket);
+        if (r.rsi != 1)
+            socket->state().read_closed[side] = true;
+        if (r.rsi != 0)
+            socket->state().write_closed[side] = true;
+    }
+    uint32_t events = Ready_read | Ready_write | Ready_closed;
+    socket->notify(events | (events << 16));
+    return 0;
+}
+
+unsigned socket_events(File_description &file)
+{
+    if (!file.object->socket)
+        return named_socket_events(file);
+    auto &socket = *file.object->socket;
+    unsigned side = file.object->socket_side;
+    Socket_lock lock(socket);
+    auto &in = socket.state().rings[side ^ 1];
+    auto &out = socket.state().rings[side];
+    bool peer = recipient(socket, side ^ 1);
+    bool eof = !peer || socket.state().read_closed[side] || socket.state().write_closed[side ^ 1];
+    bool closed = !peer || socket.state().write_closed[side] || socket.state().read_closed[side ^ 1];
+    bool readable = socket.packet() ? in.mark_count != 0 : in.written != in.read;
+    bool writable = out.written - out.read < Socket_pair::Capacity
+        && (!socket.packet() || out.mark_count < Socket_pair::Max_messages);
+    return (readable || eof ? 1 : 0) | (peer && (writable || closed) ? 4 : 0)
+        | (eof && socket.type != Socket_dgram ? 0x2000 : 0) | (eof && closed ? 16 : 0);
+}
+
+void notify_socket_task_dead(Process_family const *family, uint32_t pid)
+{
+    // 異常終了でcloseを通らなかった端点も、EOFを待つ相手へ直接通知する。
+    for (auto const &entry : sockets) {
+        auto socket = entry.lock();
+        if (!socket || socket->family.get() != family)
+            continue;
+        bool affected = false;
+        {
+            Socket_lock lock(*socket);
+            for (auto &owner : socket->state().owners)
+                if (owner.pid == socket->child_owner(pid) && (owner.refs[0] || owner.refs[1])) {
+                    owner = {};
+                    affected = true;
+                    break;
+                }
+        }
+        if (affected)
+            socket->notify();
+    }
+}
+
+void finish_socket_receiver()
+{
+    runtime_lock();
+    receiver_stopping = true;
+    bool started = receiver_started;
+    runtime_unlock();
+    if (started) {
+        // 終了通知も直接送る。受信threadは通常時に周期起床しない。
+        l4_ipc_send(receiver.cap(), l4_utcb(), l4_msgtag(0, 0, 0, 0), L4_IPC_NEVER);
+        pthread_join(receiver_thread, nullptr);
+    }
+}
+}

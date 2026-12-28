@@ -20,7 +20,7 @@ tar --warning=no-unknown-keyword --no-same-owner -xzf "$archive" -C "$cache" usr
 cp -- "$cache/usr/bin/dash" "$work_dir/dash-linux"
 printf '%s  %s\n' aa07217ca9ad2590c13cda04784df1d9218d665a81bb768db9fa58c410c5334a "$work_dir/dash-linux" | sha256sum -c -
 
-# zcompと同じ配布muslを使い、組込み・外部実行・パイプをnative Linuxでも先に確認する。
+# capcompと同じ配布muslを使い、組込み・外部実行・パイプをnative Linuxでも先に確認する。
 (cd "$project_dir/tests/l4re/files" && env -i "$work_dir/busybox-musl" "$work_dir/dash-linux" -ec '
     value=dash; test "$value" = dash; test "$((2 + 3))" = 5
     bytes=$("$1" "$2" cat public.txt | "$1" "$2" wc -c)

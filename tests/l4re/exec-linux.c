@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/mman.h>
@@ -58,10 +59,12 @@ static void check_pipes(char const *program)
             && read(p[0], bytes, 1) == 0 && close(p[0]) == 0, "EOF after the last writer closes");
 
     require(pipe2(p, O_CLOEXEC) == 0, "pipe for exec");
+    require(prctl(PR_SET_KEEPCAPS, 1L, 0L, 0L, 0L) == 0, "prepare keepcaps");
     pid_t child = fork();
     require(child >= 0, "fork pipe writer");
     if (!child) {
         close(p[0]);
+        require(prctl(PR_GET_KEEPCAPS, 0L, 0L, 0L, 0L) == 1, "keepcaps inherited across fork");
         writer = dup(p[1]);
         require(writer >= 0, "duplicate writer before exec");
         char opened[24], closed[24];
@@ -150,6 +153,7 @@ int main(int argc, char **argv)
         return 31;
     }
     if (argc == 4 && !strcmp(argv[1], "pipe-writer")) {
+        require(prctl(PR_GET_KEEPCAPS, 0L, 0L, 0L, 0L) == 0, "keepcaps reset by exec");
         int writer = atoi(argv[2]), closed = atoi(argv[3]);
         char payload[9000]; memset(payload, 'p', sizeof(payload));
         require(fcntl(closed, F_GETFD) == -1 && errno == EBADF && write(writer, payload, sizeof(payload)) == sizeof(payload),
@@ -200,6 +204,8 @@ int main(int argc, char **argv)
         return 0;
     }
     check_pipes(program);
+    require(prctl(PR_GET_KEEPCAPS, 0L, 0L, 0L, 0L) == 1
+            && prctl(PR_SET_KEEPCAPS, 0L, 0L, 0L, 0L) == 0, "parent keepcaps independent");
     check_vfork(program);
     if (strcmp(program, argv[0]))
         require(open("/tmp/not-published", O_CREAT | O_WRONLY, 0600) == -1 && errno == EACCES,

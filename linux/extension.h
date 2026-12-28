@@ -1,0 +1,50 @@
+#pragma once
+#include <l4/sys/types.h>
+#include "../include/capcomp.h"
+#include <array>
+#include <memory>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace Capcomp {
+struct Thread_state;
+struct Registers;
+struct Linux_stat;
+struct File_ops;
+using Environment = std::vector<std::string>;
+using Syscall = long (*)(Thread_state &, Registers &);
+
+// コンストラクタで登録する。同じ番号を複数のモジュールが所有することはできない。
+void register_syscall(unsigned number, Syscall handler);
+// 検査済みの呼出しを標準実装へ渡す。再ディスパッチはしない。
+long linux_syscall(Thread_state &thread, Registers &r);
+
+// forkの際はモジュールごとに設定値だけを渡す。nativeのアドレスや関数は渡さない。
+using Module_settings = std::array<uint64_t, std::size(Module_caps)>;
+struct Guest_setup {
+    // forkでは既存の環境とFDを引き継ぐため、環境の構築は初回のみ。
+    void (*initialize)(Thread_state &, Environment *);
+    struct Inherited_cap {
+        char const *name;
+        L4_cap_fpage_rights rights;
+    };
+    std::vector<Inherited_cap> inherited;
+    int (*option)(int argc, char **argv, bool &verbose) = nullptr;
+    uint64_t settings = 0;
+    size_t index = 0;
+    Guest_setup *next = nullptr;
+    std::shared_ptr<File_ops> (*restore_file)(l4_cap_idx_t) = nullptr;
+    // 0 は標準処理に委譲、1 は取得済み、負数は errno。
+    long (*stat)(Thread_state &, std::string const &, Linux_stat &) = nullptr;
+    long (*proc_text)(Thread_state &, std::string const &, std::string &) = nullptr;
+};
+long module_proc_text(Thread_state &, std::string const &, std::string &);
+long module_stat(Thread_state &, std::string const &, Linux_stat &);
+std::shared_ptr<File_ops> restore_file(unsigned module, l4_cap_idx_t);
+void register_setup(Guest_setup &setup);
+int module_option(int argc, char **argv, bool &verbose);
+Module_settings module_settings();
+void setup_guest(Thread_state &thread, Environment *environment, Module_settings const *saved = nullptr);
+L4_cap_fpage_rights inherited_rights(char const *name);
+}

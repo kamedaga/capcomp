@@ -15,7 +15,15 @@ static unsigned ready, start, counter;
 static long process, tids[Threads];
 static _Thread_local unsigned tls_value = 7;
 static volatile sig_atomic_t signal_armed, signal_received;
-static void caught_signal(int signal) { if (signal == SIGUSR1) signal_received = 1; }
+static unsigned char alternate_stack[32768];
+static volatile sig_atomic_t on_alternate_stack;
+static void caught_signal(int signal)
+{
+    uintptr_t address = (uintptr_t)&signal;
+    on_alternate_stack = address >= (uintptr_t)alternate_stack
+        && address - (uintptr_t)alternate_stack < sizeof(alternate_stack);
+    if (signal == SIGUSR1) signal_received = 1;
+}
 
 static void require(int ok, char const *step)
 {
@@ -45,6 +53,8 @@ static void *worker(void *argument)
 static void *compute_with_signal(void *unused)
 {
     (void)unused;
+    stack_t old_stack, stack = {.ss_sp = alternate_stack, .ss_size = sizeof(alternate_stack)};
+    require(sigaltstack(&stack, &old_stack) == 0, "register alternate signal stack");
     int damaged;
     // armed後はsyscallを一度も呼ばない。非同期の入口とsigreturnの両方が状態を保つ必要がある。
     __asm__ volatile(
@@ -63,6 +73,7 @@ static void *compute_with_signal(void *unused)
         : [received] "m"(signal_received)
         : "rax", "rcx", "rdx", "r11", "xmm0", "cc", "memory");
     require(!damaged && tls_value == 7, "async signal preserved GPR, flags, XMM, red zone, and TLS");
+    require(on_alternate_stack && sigaltstack(&old_stack, NULL) == 0, "alternate stack delivery and restore");
     return 0;
 }
 
@@ -86,7 +97,7 @@ int main(void)
         require(tids[i] > 0 && tids[i] != process, "worker TID");
     }
     require(tids[0] != tids[1] && counter == Threads * Iterations && tls_value == 7, "shared counter and private TLS");
-    struct sigaction action = {.sa_handler = caught_signal};
+    struct sigaction action = {.sa_handler = caught_signal, .sa_flags = SA_ONSTACK};
     sigemptyset(&action.sa_mask);
     require(sigaction(SIGUSR1, &action, 0) == 0 && pthread_attr_init(&attributes) == 0
             && pthread_attr_setstacksize(&attributes, 65536) == 0

@@ -9,7 +9,7 @@ import time
 from check import ANSI, require
 
 COMMANDS = (
-    ("PS1='zcomp> '; value=builtin; echo \"$value\"-ready", "builtin-ready"),
+    ("PS1='capcomp> '; value=builtin; echo \"$value\"-ready", "builtin-ready"),
     ("/bin/echo external; printf 'echo-status:%s\\n' \"$?\"", "echo-status:0"),
     ("/bin/cat public.txt; printf 'cat-status:%s\\n' \"$?\"", "cat-status:0"),
     ("/bin/false; printf 'false-status:%s\\n' \"$?\"", "false-status:1"),
@@ -50,7 +50,7 @@ def run(command, log, timeout, shell):
                 log.flush()
             text = ANSI.sub("", data.decode(errors="replace")).replace("\r", "")
             current = text
-            require(not any(error in text for error in ("[zcomp-run] Error:", "event=exception", "lua error:",
+            require(not any(error in text for error in ("[linux-comp] Error:", "event=exception", "lua error:",
                                                        "sh: can't fork:", "Out of memory")),
                     "Guest execution failed")
             if marker in text[offset:]:
@@ -67,7 +67,7 @@ def run(command, log, timeout, shell):
         require(expected not in line, "A shell expectation occurs in its input")
         offset = send(line)
         text = until(expected, offset)
-        return until("zcomp> ", text.index(expected, offset) + len(expected))
+        return until("capcomp> ", text.index(expected, offset) + len(expected))
 
     def control(line, executable, key):
         offset = send(line)
@@ -75,7 +75,7 @@ def run(command, log, timeout, shell):
         time.sleep(0.1)
         # execの入口を観測してから、端末の制御文字を同じserial経路へ送る。
         process.stdin.write(bytes([key])); process.stdin.flush()
-        return until("zcomp> ", len(current))
+        return until("capcomp> ", len(current))
 
     try:
         until("$ ")
@@ -91,13 +91,13 @@ def run(command, log, timeout, shell):
         control("/bin/sleep 60", "sleep", 26)
         command("jobs", "Stopped")
         offset = send("bg")
-        until("zcomp> ", offset)
+        until("capcomp> ", offset)
         command("jobs", "Running")
         offset = send("fg")
         until("/bin/sleep 60", offset)
         time.sleep(0.1)
         process.stdin.write(b"\x03"); process.stdin.flush()
-        until("zcomp> ", len(current))
+        until("capcomp> ", len(current))
         command("printf 'foreground-interrupt:%s\\n' \"$?\"", "foreground-interrupt:130")
         control("/bin/sh -c 'while :; do :; done'", "sh", 26)
         command("jobs", "Stopped")
@@ -105,7 +105,7 @@ def run(command, log, timeout, shell):
         until("/bin/sh -c", offset)
         time.sleep(0.1)
         process.stdin.write(b"\x03"); process.stdin.flush()
-        until("zcomp> ", len(current))
+        until("capcomp> ", len(current))
         command("printf 'resumed-interrupt:%s\\n' \"$?\"", "resumed-interrupt:130")
         offset = send("/bin/sleep 60 &")
         until("path=/bin/sleep", offset)
@@ -113,20 +113,20 @@ def run(command, log, timeout, shell):
         process.stdin.write(b"\x03"); process.stdin.flush()
         # dashはnative Linuxでも入力待ちのCtrl-C後、次の改行でpromptを再表示する。
         if shell == "dash": process.stdin.write(b"\n"); process.stdin.flush()
-        until("zcomp> ", len(current))
+        until("capcomp> ", len(current))
         command("jobs", "Running")
         command("kill \"$!\"; wait \"$!\"; printf 'background-exit:%s\\n' \"$?\"", "background-exit:143")
         control("/bin/cat", "cat", 4)
         command("printf 'terminal-eof:%s\\n' \"$?\"", "terminal-eof:0")
         command("echo \"$value\"-after-jobs", "builtin-after-jobs")
         offset = send("exit 0")
-        text = until("[zcomp-suite] complete cases=1 failed=0", offset)
+        text = until("[capcomp-suite] complete cases=1 failed=0", offset)
         require("public!" in text, "The external cat did not read the published file")
-        executions = re.findall(r"\[zcomp-exec\] pid=(\d+) path=/bin/(echo|cat|false) prepared=yes", text)
+        executions = re.findall(r"\[capcomp-exec\] pid=(\d+) path=/bin/(echo|cat|false) prepared=yes", text)
         require({name for _, name in executions} == {"echo", "cat", "false"}, "Missing external exec evidence")
         children = {int(pid) for pid, _ in executions}
         require(len(children) >= 3 and min(children) > 1, "External commands did not use distinct child processes")
-        forks = {int(pid) for pid in re.findall(r"\[zcomp-fork\] parent=\d+ child=(\d+)", text)}
+        forks = {int(pid) for pid in re.findall(r"\[capcomp-fork\] parent=\d+ child=(\d+)", text)}
         require(children <= forks, "An exec did not belong to a forked child")
         calls = re.search(r"Process calls: clone=(\d+) wait4=(\d+)", text)
         require(calls and int(calls[1]) >= 3 and int(calls[2]) >= 3, "The shell did not fork and reap its commands")

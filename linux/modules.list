@@ -1,0 +1,115 @@
+modaddr 0x01100000
+# serialのみを使うQEMUでは、非表示のVGAへの出力とスクロールを止める。
+default-kernel fiasco -serial_esc -noscreen
+default-bootstrap bootstrap
+
+entry capcomp
+roottask moe rom/capcomp.cfg
+module l4re
+module ned
+module capcomp.cfg
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module resources-linux
+module policy-linux
+module pthread-linux
+module dynamic-hello
+module ld-musl-x86_64.so.1
+module libcapcomp-example.so
+module public.txt
+module secret.txt
+module dynamic-bypass
+module libcapcomp-native.so
+
+entry capcomp_dynamic
+roottask moe rom/capcomp.cfg dynamic
+module l4re
+module ned
+module capcomp.cfg
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module dynamic-hello
+module ld-musl-x86_64.so.1
+module libcapcomp-example.so
+
+entry capcomp_bypass_dynamic
+roottask moe rom/capcomp.cfg bypass-dynamic
+module l4re
+module ned
+module capcomp.cfg
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module dynamic-bypass
+module ld-musl-x86_64.so.1
+module libcapcomp-native.so
+module public.txt
+module secret.txt
+
+entry capcomp_busybox
+roottask moe rom/capcomp.cfg busybox
+module l4re
+module ned
+module capcomp.cfg
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module busybox
+module busybox-musl
+module public.txt
+module secret.txt
+
+entry capcomp_sqlite
+roottask moe rom/capcomp.cfg sqlite
+module l4re
+module ned
+module capcomp.cfg
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module sqlite3
+module sqlite-musl
+module libreadline.so.8
+module libncursesw.so.6
+module sqlite-query.sql
+module sqlite-memory.sql
+module sample.db
+
+entry capcomp_shell
+roottask moe rom/capcomp.cfg shell
+module l4re
+module ned
+module capcomp.cfg
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module busybox
+module busybox-musl
+module public.txt
+
+entry capcomp_exec
+roottask moe rom/capcomp.cfg exec
+module l4re
+module ned
+module capcomp.cfg
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module exec-probe
+module public.txt
+
+entry capcomp_dash
+roottask moe rom/capcomp.cfg dash
+module l4re
+module ned
+module capcomp.cfg
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module dash-linux
+module busybox
+module busybox-musl
+module public.txt
+
+entry capcomp_module
+roottask moe rom/module.cfg
+module l4re
+module ned
+module module.cfg
+module capcomp-runtime
+module[nostrip] test-module.so
+module[nostrip] companion.so

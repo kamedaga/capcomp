@@ -4,7 +4,7 @@
 
 /* L4ReのヘッダからABI定義だけを使い、攻撃操作はCRT・libc・L4Reライブラリに依存させない。
  * 既知のランタイム配置を持つ動的ELFから、shimを迂回するゲストである。 */
-#ifndef ZCOMP_ENV_ADDRESS
+#ifndef CAPCOMP_ENV_ADDRESS
 #error ランタイムのl4re_global_envのアドレスをビルド時に指定してください
 #endif
 
@@ -210,7 +210,7 @@ int probe_main(unsigned long argc, char const *const *argv)
         return 0;
     }
     unsigned char const *native_instruction = native_instruction_address();
-#ifdef ZCOMP_DYNAMIC_PROBE
+#ifdef CAPCOMP_DYNAMIC_PROBE
     require((unsigned long)native_instruction >= 0x60000000UL
             && (unsigned long)native_instruction < 0x68000000UL,
             "The bypass instruction is not in a guest DSO mapping", (long)native_instruction);
@@ -224,7 +224,7 @@ int probe_main(unsigned long argc, char const *const *argv)
     unsigned long long shim_after = shim_call_count();
     require(tid > 0 && pid > 0 && shim_after == shim_before + 2,
             "Shim counter did not count the control syscalls", shim_after - shim_before);
-    l4re_env_t *env = *(l4re_env_t **)ZCOMP_ENV_ADDRESS;
+    l4re_env_t *env = *(l4re_env_t **)CAPCOMP_ENV_ADDRESS;
     utcb = l4_utcb_direct();
     // 標準cap allocatorが予約済みの範囲より後ろを使い、既存capの上書きを避ける。
     // この単一スレッド試験だけの予約であり、汎用のゲスト用cap allocatorではない。

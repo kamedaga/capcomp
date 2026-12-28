@@ -8,6 +8,7 @@ import time
 from log import normalize
 
 CASES = {
+    "module": ("module",),
     "all": ("dynamic", "files", "pthread", "db-full", "db-hide",
             "cap-ok", "no-out", "no-file", "low-mem", "no-mem", "no-proc", "lo-proc"),
     "dynamic": ("dynamic",),
@@ -16,12 +17,12 @@ CASES = {
     "sqlite": ("sq-mem", "sq-read"),
     "exec": ("ex-ok", "ex-low"),
 }
-EXIT_STATUS = {"bb-hide": 1, "bb-secr": 1}
+EXIT_STATUS = {"module": 37, "bb-hide": 1, "bb-secr": 1}
 DENIED_CAPS = {"no-out": "linux_stdout", "no-file": "linux_files",
                "no-mem": "linux_memory", "no-proc": "linux_process"}
 LIMITED_CAPS = {"low-mem": "linux_memory", "lo-proc": "linux_process"}
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-DONE = re.compile(r"\[zcomp-suite\] complete cases=(\d+) failed=(\d+)")
+DONE = re.compile(r"\[capcomp-suite\] complete cases=(\d+) failed=(\d+)")
 
 
 def require(ok, message):
@@ -62,10 +63,14 @@ def capture(command, path, timeout):
 def validate(text, selected, work):
     expected = CASES[selected]
     require("Welcome to the L4Re Microkernel!" in text, "Guest kernel did not boot")
-    results = re.findall(r"\[zcomp-result\] case=([\w-]+) status=(\d+)", text)
+    results = re.findall(r"\[capcomp-result\] case=([\w-]+) status=(\d+)", text)
     require(sorted(results) == sorted((name, str(EXIT_STATUS.get(name, 0))) for name in expected),
             "Missing, failed, or unexpected guest tasks")
     require(DONE.findall(text) == [(str(len(expected)), "0")], "Incomplete suite")
+    if selected == "module":
+        require("PASS: Runtime modules initialized" in text, "Runtime module failed")
+        print("PASS: Two modules, cross-module functions, data, TLS and constructor order.")
+        return
     for case in expected:
         output = (case + "-out")[:8]
         diagnostic = "\n".join(re.findall(rf"^{case}\s*\| (.*)$", text, re.M))
@@ -76,6 +81,9 @@ def validate(text, selected, work):
         if case == "dynamic":
             require("PASS: Dynamic musl auxv, relocation, constructors, TLS, shared-library syscall, and fork." in actual,
                     "Dynamic startup or fork failed")
+            for feature in ("Memfd file-backed", "Eventfd counters", "Epoll level-triggered",
+                            "Epoll edge", "Named Unix sockets", "Unix socketpair and SCM_RIGHTS"):
+                require(f"PASS: {feature}" in actual, f"Missing dynamic test: {feature}")
         elif case == "files":
             require("PASS: File operations, private mappings, zeroing, partial protection, and unmapping." in actual,
                     "Resource operations failed")
