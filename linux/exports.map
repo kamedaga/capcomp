@@ -16,6 +16,7 @@
             Capcomp::guest_path*;
             Capcomp::path_at*;
             Capcomp::shared_rom_backing*;
+            Capcomp::memfd_size*;
             Capcomp::prepare_connect*;
             Capcomp::connect_peer*;
             Capcomp::publish_socket*;

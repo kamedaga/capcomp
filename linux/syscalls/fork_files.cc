@@ -91,7 +91,10 @@ long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapsho
             return -EOPNOTSUPP;
         if (auto endpoint = file.unix_socket) {
             auto &out = record.endpoint;
-            if (!file.socket && !(endpoint->service && endpoint->type == Socket_dgram))
+            // 未接続・未 bind のソケットには引き継ぐ通信相手や待ち行列がない。
+            bool unbound = endpoint->address.empty() && endpoint->peer.empty() && !endpoint->connecting
+                && !endpoint->listening && !endpoint->service && !endpoint->destination;
+            if (!file.socket && !unbound && !(endpoint->service && endpoint->type == Socket_dgram))
                 return -EOPNOTSUPP;
             if (endpoint->address.bytes.size() > sizeof(out.local) || endpoint->peer.bytes.size() > sizeof(out.peer))
                 return -ENAMETOOLONG;

@@ -398,6 +398,8 @@ int main(int argc, char **argv)
     check_packet_pairs();
     check_eventfd();
     check_epoll_modes();
+    int unbound = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    require(unbound >= 0, "unbound socket before fork");
     int inherited_event = eventfd(0, 0);
     require(inherited_event >= 0, "eventfd before fork");
     int sockets[2];
@@ -412,6 +414,10 @@ int main(int argc, char **argv)
     // 新しいmain/interpreter配置も既存forkで複製し、guest TLSや再配置済みDSOを壊さない。
     pid_t child = fork();
     require(child >= 0, "fork dynamic process");
+    int type = 0;
+    socklen_t type_length = sizeof(type);
+    require(getsockopt(unbound, SOL_SOCKET, SO_TYPE, &type, &type_length) == 0 && type == SOCK_DGRAM
+            && (fcntl(unbound, F_GETFL) & O_NONBLOCK) && close(unbound) == 0, "unbound socket across fork");
     if (!child) {
         if (!native)
             require(prctl(PR_GET_SECCOMP, 0L, 0L, 0L, 0L) == 2, "child retained filter");

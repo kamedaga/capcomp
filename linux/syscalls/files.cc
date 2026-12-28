@@ -142,7 +142,7 @@ void regular_stat(File_object const &file, Linux_stat &stat)
     }
     stat.mode = file.ram_attrs ? file.ram_attrs->mode : 0100000 | mode;
     // ROMにはUnixの実行bitがないため、公開されたELFは実行可能な通常ファイルとして表す。
-    if (file.size >= SELFMAG && !std::memcmp(file.data, ELFMAG, SELFMAG))
+    if (file.data && file.size >= SELFMAG && !std::memcmp(file.data, ELFMAG, SELFMAG))
         stat.mode |= 0111;
     stat.device = file.temporary ? 2 : file.kind == File_object::Kind::Memfd ? 3 : 1;
     stat.inode = file.inode;
