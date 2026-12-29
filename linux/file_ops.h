@@ -23,6 +23,8 @@ struct File_ops {
     explicit File_ops(void const *type = nullptr) : type(type) {}
     void const *const type;
     virtual ~File_ops() = default;
+    // dupで実体が残っても、閉じたFD番号を待つ処理に再検査させる。
+    virtual void descriptor_closed() {}
     virtual long socket_call(Thread_state &, Registers const &) { return -ENOTSOCK; }
     // 借用した cap を子にマップする。未対応の場合は CLOEXEC の番号だけを保持する。
     virtual long fork_cap(unsigned, File_cap &) const { return -EOPNOTSUPP; }

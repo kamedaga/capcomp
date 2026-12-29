@@ -43,6 +43,22 @@ int main(void)
     require(mmap(memory + Page, Page, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == memory + Page, "fixed replacement");
     require(memory[Page] == 0 && memory[0] == 0x51 && memory[2 * Page] == 0x72, "neighbor contents retained");
+    // 中央だけが独立した1ページ。隣を含めた保護変更でも実体とoffsetを保つ。
+    memory[Page] = 0xa5;
+    require(!mprotect(memory, 3 * Page, PROT_READ)
+            && memory[0] == 0x51 && memory[Page] == 0xa5 && memory[2 * Page] == 0x72,
+            "mixed read-only mappings");
+    require(!mprotect(memory, 3 * Page, PROT_READ | PROT_WRITE), "mixed writable mappings");
+    memory[Page] = 0x3c;
+    require(!mprotect(memory + Page, Page, PROT_NONE)
+            && !mprotect(memory + Page, Page, PROT_READ | PROT_WRITE)
+            && memory[Page] == 0x3c, "private page survives PROT_NONE");
+    require(!munmap(memory + Page, Page), "release dirty page");
+    require(mmap(memory + Page, Page, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == memory + Page,
+            "reuse dirty page");
+    for (size_t i = 0; i < Page; ++i)
+        require(!memory[Page + i], "reused page is zeroed");
     require(munmap(memory, 3 * Page) == 0 && close(fd) == 0, "release resources");
     puts("PASS: File operations, private mappings, zeroing, partial protection, and unmapping.");
     return 0;

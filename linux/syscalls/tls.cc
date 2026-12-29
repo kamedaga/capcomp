@@ -1,4 +1,5 @@
 #include "../guest.h"
+#include "../../include/capcomp.h"
 #include <l4/sys/segment.h>
 #include <l4/sys/utcb.h>
 #include <pthread-l4.h>
@@ -7,11 +8,10 @@
 
 namespace Capcomp {
 extern "C" {
-long capcomp_set_guest_gs(uintptr_t base);
 uint16_t capcomp_anchor_selector = 0;
 }
 namespace {
-// nativeライブラリの先頭slotと競合しないよう、入口は後半2個を専有する。
+constexpr unsigned Anchor_slot = 1;
 constexpr unsigned Native_gdt_slot = 2;
 constexpr unsigned Guest_gdt_slot = Native_gdt_slot + 1;
 
@@ -19,6 +19,11 @@ uint64_t tls_descriptor(uintptr_t base)
 {
     return 0x00cff2000000ffffULL | ((base & 0xffff) << 16)
         | (((base >> 16) & 0xff) << 32) | (((base >> 24) & 0xff) << 56);
+}
+
+long set_gs(uintptr_t base, l4_utcb_t *utcb)
+{
+    return fiasco_amd64_set_segment_base(L4_INVALID_CAP, L4_AMD64_SEGMENT_GS, base, utcb);
 }
 
 long set_guest_fs(Execution_context &context, uintptr_t base)
@@ -66,67 +71,68 @@ void bind_execution(Execution_context &context)
     auto utcb = l4_utcb();
     __asm__ volatile("mov %%fs:0,%0; mov %%fs,%1"
                      : "=r"(context.native_fs), "=r"(context.original_fs_selector));
+    context.full_fx = !capcomp_preserves_x87_state();
     prepare_fs_selectors(context, utcb);
     if (switch_guest_gs) {
-        // GDTの同じslotに各Thread固有の入口を設定する。入口ではGPRやflagsを使う前にGSを戻せる。
+        // GDTの同じslotに各Thread固有の入口を設定する。入口ではGPRやflagsを使う前にFSで参照する。
         auto base = reinterpret_cast<uintptr_t>(context.anchor);
         if (base > UINT32_MAX)
-            fail("GS anchor is outside the GDT address range");
+            fail("syscall anchor is outside the GDT address range");
         auto descriptor = tls_descriptor(base);
-        long selector = fiasco_gdt_set(L4_INVALID_CAP, &descriptor, sizeof(descriptor), 1, utcb);
+        long selector = fiasco_gdt_set(L4_INVALID_CAP, &descriptor, sizeof(descriptor), Anchor_slot, utcb);
         if (selector <= 0)
-            fail("Cannot prepare the GS anchor", selector);
+            fail("Cannot prepare the syscall anchor", selector);
         uint16_t expected = 0;
         if (!__atomic_compare_exchange_n(&capcomp_anchor_selector, &expected, selector, false,
                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED) && expected != selector)
-            fail("Inconsistent GS selector");
+            fail("Inconsistent anchor selector");
     }
     context.anchor[0] = reinterpret_cast<uintptr_t>(utcb);
     context.anchor[1] = reinterpret_cast<uintptr_t>(&context);
-    long result = fiasco_amd64_set_segment_base(L4_INVALID_CAP, L4_AMD64_SEGMENT_GS,
-        reinterpret_cast<uintptr_t>(context.anchor), utcb);
+    context.anchor[2] = reinterpret_cast<uintptr_t>(context.anchor);
+    uintptr_t gs = context.anchor[2];
+    if (switch_guest_gs && context.native_fs_selector) {
+        // ここからunbindまでnativeはFSのTLSからUTCBを取得する。
+        capcomp_bind_utcb(utcb);
+        asm volatile("mov %0,%%fs" :: "rm"(context.native_fs_selector) : "memory");
+        gs = context.guest_gs;
+    }
+    long result = set_gs(gs, utcb);
     if (result < 0)
         fail("Cannot bind the per-thread syscall entry", result);
     // 初期化途中のworkerも生成元から見えるため、UTCBとGSの準備後にだけ操作先を公開する。
     __atomic_store_n(&context.thread->native_thread, pthread_l4_cap(pthread_self()), __ATOMIC_RELEASE);
 }
 
-void unbind_execution()
+void unbind_execution(Execution_context &context)
 {
-    auto utcb = l4_utcb();
-    uintptr_t pointer;
-    __asm__ volatile("mov %%gs:8,%0" : "=r"(pointer));
-    auto &context = *reinterpret_cast<Execution_context *>(pointer);
-    // selectorを0へ戻すとFS基点も消える。libpthreadへ戻る前に元のnative TLSを復元する。
-    __asm__ volatile("mov %w0,%%fs" :: "r"(context.original_fs_selector) : "memory");
-    if (!context.original_fs_selector
-        && fiasco_amd64_set_fs(L4_INVALID_CAP, context.native_fs, utcb) < 0)
-        __builtin_trap();
-    // Fiasco amd64の標準GS基点はMR領域直後のutcb_addr。Thread_stateを破棄する前に戻す。
+    auto utcb = reinterpret_cast<l4_utcb_t *>(context.anchor[0]);
+    // FSを元に戻す前に、libpthreadの標準GS:0を復元する。
     auto native_anchor = reinterpret_cast<uintptr_t *>(utcb) + L4_UTCB_GENERIC_DATA_SIZE;
     if (*native_anchor != reinterpret_cast<uintptr_t>(utcb))
         fail("Invalid native UTCB anchor");
-    if (switch_guest_gs)
-        __asm__ volatile("mov %w0,%%gs" :: "r"(0) : "memory");
-    long result = fiasco_amd64_set_segment_base(L4_INVALID_CAP, L4_AMD64_SEGMENT_GS,
-        reinterpret_cast<uintptr_t>(native_anchor), utcb);
-    if (result < 0)
-        fail("Cannot restore the native UTCB anchor", result);
+    if (set_gs(reinterpret_cast<uintptr_t>(native_anchor), utcb) < 0)
+        __builtin_trap();
+    if (switch_guest_gs && context.native_fs_selector)
+        capcomp_bind_utcb(nullptr);
+    asm volatile("mov %w0,%%fs" :: "r"(context.original_fs_selector) : "memory");
+    if (!context.original_fs_selector
+        && fiasco_amd64_set_fs(L4_INVALID_CAP, context.native_fs, utcb) < 0)
+        __builtin_trap();
 }
 
-extern "C" long capcomp_set_fs(uintptr_t base)
+extern "C" long capcomp_set_fs(Execution_context *context, bool native)
 {
-    // UTCBはGSから取得できる。FSがゲストを指す間にEnvやlibcを経由してはならない。
-    // selectorの高速経路を使えない基点でも、Linuxの64-bit TLSを切り捨てない。
-    return fiasco_amd64_set_fs(L4_INVALID_CAP, base, l4_utcb());
-}
-
-// GSを外した後はl4_utcb()を呼べないため、切替前に取得して明示的に渡す。
-extern "C" long capcomp_set_guest_gs(uintptr_t base)
-{
-    auto utcb = l4_utcb();
-    __asm__ volatile("mov %w0,%%gs" :: "r"(0) : "memory");
-    return fiasco_amd64_set_segment_base(L4_INVALID_CAP, L4_AMD64_SEGMENT_GS, base, utcb);
+    // FSの切替途中はTLSを参照できない。UTCBを入口の保存領域から直接渡す。
+    auto utcb = reinterpret_cast<l4_utcb_t *>(context->anchor[0]);
+    // native FS自体がGDTに収まらない場合だけ、従来通りGSも往復させる。
+    if (switch_guest_gs && !context->native_fs_selector) {
+        auto gs = native ? context->anchor[2] : context->guest_gs;
+        if (set_gs(gs, utcb) < 0)
+            return -EIO;
+    }
+    return fiasco_amd64_set_fs(L4_INVALID_CAP,
+                                native ? context->native_fs : context->guest_fs, utcb);
 }
 
 long arch_prctl(Thread_state &thread, Registers const &r)
@@ -151,6 +157,8 @@ long arch_prctl(Thread_state &thread, Registers const &r)
     if (switch_guest_gs && r.rdi == 0x1001) { // ARCH_SET_GS
         if (r.rsi >= User_address_end)
             return -EPERM;
+        if (thread.execution.native_fs_selector && set_gs(r.rsi, l4_utcb()) < 0)
+            return -EIO;
         thread.execution.guest_gs = r.rsi;
         return 0;
     }

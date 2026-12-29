@@ -47,6 +47,7 @@ static_assert(sizeof(Linux_statfs) == 120, "Linux x86-64のstatfsは120バイト
 
 // Linux ABIの入口をまとめ、起動処理やRegionの実装にsyscall固有の宣言を混在させない。
 struct Address_space;
+class Guest_access;
 long guest_path(Address_space const &, uint64_t, char (&)[256], bool allow_empty = false);
 long path_at(Thread_state const &thread, int32_t dirfd, uint64_t address, std::string &name, bool follow = true);
 long read_directory(Thread_state &thread, Registers const &r);
@@ -76,11 +77,13 @@ long control_fd(Thread_state &thread, Registers const &registers);
 long remap_memory(Thread_state &thread, Registers const &registers);
 long map_memory(Thread_state &thread, Registers const &registers);
 long unmap_memory(Thread_state &thread, Registers const &registers);
-long memory_residency(Thread_state &thread, Registers const &r);
+long memory_residency(Address_space const &space, Guest_access const &access, Registers const &r);
 long lock_memory(Thread_state &thread, Registers const &r, bool lock);
 long advise_memory(Thread_state &thread, Registers const &r);
 long sync_memory(Thread_state &thread, Registers const &registers);
 long protect_memory(Thread_state &thread, Registers const &registers);
 long arch_prctl(Thread_state &thread, Registers const &registers);
+long dispatch_syscall(Registers &registers, Thread_state &thread);
 extern "C" long capcomp_l4_dispatch(Registers *registers, Thread_state *thread);
+extern "C" long capcomp_l4_async(Registers *registers, Thread_state *thread);
 }

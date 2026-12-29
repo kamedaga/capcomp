@@ -17,9 +17,10 @@
  * よって呼び出し側に見せる統計を「網羅率」と呼んではならない。
  */
 static enum capcomp_site_kind classify(const ZydisDecoder *decoder,
-                                     const uint8_t *code, size_t size, size_t at, int syscall_only)
+                                     const uint8_t *code, size_t size, size_t at, int syscall_only,
+                                     size_t window, size_t *operand_start)
 {
-    const size_t left = at > CAPCOMP_SCAN_WINDOW ? at - CAPCOMP_SCAN_WINDOW : 0;
+    const size_t left = at > window ? at - window : 0;
     size_t streams = at - left;
     if (streams > CAPCOMP_SCAN_STREAMS)
         streams = CAPCOMP_SCAN_STREAMS;
@@ -48,6 +49,17 @@ static enum capcomp_site_kind classify(const ZydisDecoder *decoder,
                 break;
             }
             if (instruction.length > at - pos) {
+                if (operand_start) {
+                    /* 二つの短い窓で同じ命令の相対分岐またはメモリ変位の中に収まるか。 */
+                    const struct ZydisDecodedInstructionRawImm_ *imm = &instruction.raw.imm[0];
+                    int relative = imm->is_relative && at >= pos + imm->offset
+                                   && at + 2 <= pos + imm->offset + imm->size / 8;
+                    int displacement = at >= pos + instruction.raw.disp.offset
+                        && at + 2 <= pos + instruction.raw.disp.offset + instruction.raw.disp.size / 8;
+                    if ((!relative && !displacement) || (*operand_start != SIZE_MAX && *operand_start != pos))
+                        return CAPCOMP_SITE_AMBIGUOUS;
+                    *operand_start = pos;
+                }
                 ++covered;
                 break;
             }
@@ -67,7 +79,7 @@ int capcomp_instruction_boundary(const uint8_t *code, size_t size, size_t at)
     if (at >= size || !ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64,
                                                      ZYDIS_STACK_WIDTH_64)))
         return 0;
-    return classify(&decoder, code, size, at, 0) == CAPCOMP_SITE_ACCEPT;
+    return classify(&decoder, code, size, at, 0, CAPCOMP_SCAN_WINDOW, NULL) == CAPCOMP_SITE_ACCEPT;
 }
 
 int capcomp_scan(const uint8_t *code, size_t size, capcomp_site_fn visit, void *ctx,
@@ -85,7 +97,16 @@ int capcomp_scan(const uint8_t *code, size_t size, capcomp_site_fn visit, void *
     for (size_t at = 0; at + 1 < size; ++at) {
         if (code[at] != 0x0f || code[at + 1] != 0x05)
             continue;
-        enum capcomp_site_kind kind = classify(&decoder, code, size, at, 1);
+        enum capcomp_site_kind kind = classify(&decoder, code, size, at, 1, CAPCOMP_SCAN_WINDOW, NULL);
+        /* 関数間のデータで全列が途切れたときだけ、独立した二組の開始点で確認する。
+         * 採用する書換え箇所を増やさず、通常の窓で判定が割れた箇所も変更しない。 */
+        enum { FAR_WINDOW = 88, NEAR_WINDOW = 64 };
+        if (kind == CAPCOMP_SITE_UNDECODABLE && at >= FAR_WINDOW + CAPCOMP_SCAN_STREAMS) {
+            size_t operand_start = SIZE_MAX;
+            if (classify(&decoder, code, size, at, 1, FAR_WINDOW, &operand_start) == CAPCOMP_SITE_COVERED &&
+                classify(&decoder, code, size, at, 1, NEAR_WINDOW, &operand_start) == CAPCOMP_SITE_COVERED)
+                kind = CAPCOMP_SITE_COVERED;
+        }
         ++stats->candidates;
         switch (kind) {
         case CAPCOMP_SITE_ACCEPT:      ++stats->accepted; break;

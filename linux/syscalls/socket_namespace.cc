@@ -172,7 +172,7 @@ long incoming_connection(Unix_socket &endpoint, l4_msgtag_t tag, l4_umword_t con
     endpoint.pending.push_back({std::move(description), std::move(peer)});
     endpoint.readiness.notify(Ready_read);
     reply = pair->local_gate.get();
-    runtime_notify();
+    endpoint.incoming.notify();
     return 0;
 }
 
@@ -222,7 +222,7 @@ long incoming_datagram(Unix_socket &endpoint, l4_msgtag_t tag, l4_umword_t const
     endpoint.queued_bytes += size;
     endpoint.datagrams.push_back(std::move(packet));
     endpoint.readiness.notify(Ready_read);
-    runtime_notify();
+    endpoint.incoming.notify();
     return 0;
 }
 }
@@ -327,8 +327,11 @@ long unix_socket_option(Thread_state &thread, Registers const &r)
     if (file->object->kind != File_object::Kind::Socket)
         return -ENOTSOCK;
     auto endpoint = file->object->unix_socket;
-    if (!endpoint || r.rsi != 1)
+    auto pair = file->object->socket;
+    if (r.rsi != 1 || (!endpoint && (!pair || (r.rdx != 16 && r.rdx != 3))))
         return -ENOPROTOOPT;
+    auto type = endpoint ? endpoint->type : pair->type;
+    unsigned side = file->object->socket_side;
     auto &space = *thread.process->address_space;
     if (r.rax == 54) {
         if ((r.rdx == 20 || r.rdx == 21) && endpoint->type != Socket_dgram) {
@@ -344,7 +347,7 @@ long unix_socket_option(Thread_state &thread, Registers const &r)
             timeout = time[0] * 1000000 + time[1];
             return 0;
         }
-        if (r.rdx != 16 || endpoint->type == Socket_stream)
+        if (r.rdx != 16 || type == Socket_stream)
             return -ENOPROTOOPT;
         if (r.r8 < sizeof(int))
             return -EINVAL;
@@ -352,17 +355,23 @@ long unix_socket_option(Thread_state &thread, Registers const &r)
             return -EFAULT;
         int value;
         std::memcpy(&value, reinterpret_cast<void const *>(r.r10), sizeof(value));
-        endpoint->passcred = value != 0;
+        if (endpoint)
+            endpoint->passcred = value != 0;
+        else
+            __atomic_store_n(&pair->state().passcred[side], value != 0, __ATOMIC_RELAXED);
         return 0;
     }
     // PIDは相手のshimの申告値。権限の判定は引き続きNamespaceとgateに委ねる。
-    uint32_t values[] = {endpoint->peer_pid, Guest_uid, Guest_gid};
+    uint32_t values[] = {endpoint ? endpoint->peer_pid : 0, Guest_uid, Guest_gid};
     int64_t timeout[2];
     void const *data = values;
     uint32_t size = sizeof(int);
     switch (r.rdx) {
-    case 3: values[0] = endpoint->type; break; // SO_TYPE
-    case 16: values[0] = endpoint->passcred; break;
+    case 3: values[0] = type; break; // SO_TYPE
+    case 16: // SO_PASSCRED
+        values[0] = endpoint ? endpoint->passcred
+                             : __atomic_load_n(&pair->state().passcred[side], __ATOMIC_RELAXED);
+        break;
     case 17: // SO_PEERCRED
         if (!endpoint->peer_pid)
             return -ENOTCONN;
@@ -524,11 +533,11 @@ long connect_peer(Thread_state &thread, std::shared_ptr<File_description> const 
         return result;
     if (endpoint->type == Socket_dgram) {
         endpoint->connecting = true;
-        runtime_unlock();
+        unlock_state();
         auto tag = l4_ipc_call(destination.get().cap(), l4_utcb(), l4_msgtag(Socket_type_protocol, 0, 0, 0),
                                l4_timeout(l4_timeout_from_us(1000000), l4_timeout_from_us(1000000)));
         result = ipc_result(tag);
-        runtime_lock();
+        lock_state();
         endpoint->connecting = false;
         if (result != Socket_dgram)
             return result < 0 ? result : -EPROTOTYPE;
@@ -562,7 +571,7 @@ long connect_peer(Thread_state &thread, std::shared_ptr<File_description> const 
     endpoint->connecting = true;
     auto local_address = endpoint->address;
     for (;;) {
-        runtime_unlock();
+        unlock_state();
         auto words = l4_utcb_mr()->mr;
         words[0] = (uint64_t(thread.process->pid) << 32) | endpoint->type | (blocking ? Wait_for_space : 0);
         auto tag = l4_msgtag(Connect_protocol, write_ipc_address(words, 1, local_address), 0, 0);
@@ -580,7 +589,7 @@ long connect_peer(Thread_state &thread, std::shared_ptr<File_description> const 
         tag = l4_ipc_call(destination.get().cap(), l4_utcb(), tag,
                           l4_timeout(l4_timeout_from_us(1000000), l4_timeout_from_us(1000000)));
         result = ipc_result(tag);
-        runtime_lock();
+        lock_state();
         if (result != -EAGAIN || !blocking) {
             if (result >= 0 && l4_msgtag_items(tag) != 1)
                 result = -EIO;
@@ -627,7 +636,7 @@ long accept_unix_socket(Thread_state &thread, Registers const &r)
             return -EAGAIN;
         if (thread.process->group_exiting || signal_ready(thread))
             return -EINTR;
-        runtime_wait();
+        endpoint->incoming.wait(thread);
     }
     int fd = thread.files->find_free_fd();
     if (fd < 0)
@@ -750,7 +759,7 @@ long named_socket_io(Thread_state &thread, File_description &file, Io_vector con
             && !(__atomic_load_n(&file.status_flags(), __ATOMIC_RELAXED) & O_NONBLOCK);
         L4Re::Util::Unique_cap<L4::Semaphore> waiter;
         for (;;) {
-            runtime_unlock();
+            unlock_state();
             auto words = l4_utcb_mr()->mr;
             words[0] = (uint64_t(thread.process->pid) << 32) | total;
             words[1] = files.size() | (waiter.is_valid() ? Wait_for_space : 0);
@@ -770,7 +779,7 @@ long named_socket_io(Thread_state &thread, File_description &file, Io_vector con
             tag = l4_ipc_call(gate.cap(), l4_utcb(), tag,
                               l4_timeout(l4_timeout_from_us(1000000), l4_timeout_from_us(1000000)));
             long result = ipc_result(tag);
-            runtime_lock();
+            lock_state();
             if (result != -EAGAIN || !blocking)
                 return result < 0 ? result : static_cast<long>(total);
             if (!waiter.is_valid()) {
@@ -790,7 +799,7 @@ long named_socket_io(Thread_state &thread, File_description &file, Io_vector con
             return -EAGAIN;
         if (thread.process->group_exiting || signal_ready(thread))
             return -EINTR;
-        runtime_wait();
+        endpoint->incoming.wait(thread);
     }
     auto &packet = endpoint->datagrams.front();
     size_t bytes = std::min(total, packet.data.size()), copied = 0;

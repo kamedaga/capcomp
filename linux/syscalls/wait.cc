@@ -48,7 +48,7 @@ void wait_briefly(int64_t nanoseconds)
     int64_t until = now_ns(CLOCK_REALTIME)
         + std::min(nanoseconds, Nanoseconds_per_millisecond);
     timespec deadline{until / Nanoseconds_per_second, until % Nanoseconds_per_second};
-    runtime_wait_until(deadline);
+    wait_state_change_until(deadline);
 }
 
 unsigned poll_events(Thread_state &thread, File_description *description)
@@ -80,11 +80,9 @@ static long poll_until(Thread_state &thread, Registers const &r, int64_t deadlin
         return -EINVAL;
     auto &space = *thread.process->address_space;
     size_t size = r.rsi * sizeof(Poll_fd);
-    if (size && (!space.readable(r.rdi, size) || !space.writable(r.rdi, size)))
-        return -EFAULT;
     std::array<Poll_fd, Max_poll_fds> fds;
-    if (size)
-        std::memcpy(fds.data(), reinterpret_cast<void const *>(r.rdi), size);
+    if (size && (!space.writable(r.rdi, size) || !Guest_access(space).copy_in(fds.data(), r.rdi, size)))
+        return -EFAULT;
 
     struct Subscription {
         std::shared_ptr<File_description> file;
@@ -107,11 +105,13 @@ static long poll_until(Thread_state &thread, Registers const &r, int64_t deadlin
         }
         if (ready || now_ns(CLOCK_MONOTONIC) >= deadline) {
             // 待機中にcloseやmunmapが行われた可能性もある。返却時のguest範囲をもう一度確認する。
-            if (size && !space.writable(r.rdi, size))
+            Guest_access access(space);
+            auto dest = static_cast<unsigned char *>(access.output(r.rdi, size));
+            if (size && !dest)
                 return -EFAULT;
             for (size_t i = 0; i < r.rsi; ++i) {
-                uintptr_t output = r.rdi + i * sizeof(Poll_fd) + offsetof(Poll_fd, returned);
-                std::memcpy(reinterpret_cast<void *>(output), &fds[i].returned, sizeof(fds[i].returned));
+                auto output = dest + i * sizeof(Poll_fd) + offsetof(Poll_fd, returned);
+                std::memcpy(output, &fds[i].returned, sizeof(fds[i].returned));
             }
             return ready;
         }
@@ -147,13 +147,13 @@ static long poll_until(Thread_state &thread, Registers const &r, int64_t deadlin
         if (changed)
             continue;
         if (wake == INT64_MAX)
-            runtime_wait();
+            wait_state_change();
         else {
             int64_t left = std::min(wake - now_ns(CLOCK_MONOTONIC), 86400 * Nanoseconds_per_second);
             if (left <= 0)
                 continue;
             int64_t until = now_ns(CLOCK_REALTIME) + left;
-            runtime_wait_until({until / Nanoseconds_per_second, until % Nanoseconds_per_second});
+            wait_state_change_until({until / Nanoseconds_per_second, until % Nanoseconds_per_second});
         }
     }
 }
@@ -169,10 +169,9 @@ long poll_files(Thread_state &thread, Registers const &r)
     auto &space = *thread.process->address_space;
     int64_t deadline = INT64_MAX;
     if (r.rdx) {
-        if (!space.readable(r.rdx, sizeof(Time)) || !space.writable(r.rdx, sizeof(Time)))
-            return -EFAULT;
         Time time;
-        std::memcpy(&time, reinterpret_cast<void const *>(r.rdx), sizeof(time));
+        if (!space.writable(r.rdx, sizeof(time)) || !Guest_access(space).load(r.rdx, time))
+            return -EFAULT;
         if (time.seconds < 0 || time.nanoseconds < 0 || time.nanoseconds >= Nanoseconds_per_second)
             return -EINVAL;
         if (time.seconds <= (INT64_MAX - now - time.nanoseconds) / Nanoseconds_per_second)
@@ -182,9 +181,8 @@ long poll_files(Thread_state &thread, Registers const &r)
     if (r.r10) {
         if (r.r8 != sizeof(uint64_t))
             return -EINVAL;
-        if (!space.readable(r.r10, sizeof(uint64_t)))
+        if (!Guest_access(space).load(r.r10, thread.signal_mask))
             return -EFAULT;
-        std::memcpy(&thread.signal_mask, reinterpret_cast<void const *>(r.r10), sizeof(uint64_t));
         thread.signal_mask &= ~((uint64_t(1) << 8) | (uint64_t(1) << 18)); // SIGKILL/SIGSTOP
     }
     long result = poll_until(thread, r, deadline);
@@ -199,9 +197,7 @@ long poll_files(Thread_state &thread, Registers const &r)
     if (r.rdx && (result >= 0 || result == -EINTR)) {
         int64_t remaining = std::max<int64_t>(0, deadline - now_ns(CLOCK_MONOTONIC));
         Time time{remaining / Nanoseconds_per_second, remaining % Nanoseconds_per_second};
-        if (space.writable(r.rdx, sizeof(time)))
-            std::memcpy(reinterpret_cast<void *>(r.rdx), &time, sizeof(time));
-        else if (result >= 0)
+        if (!Guest_access(space).store(r.rdx, time) && result >= 0)
             return -EFAULT;
     }
     return result;
@@ -219,11 +215,9 @@ long sleep_call(Thread_state &thread, Registers const &r)
     auto &space = *thread.process->address_space;
     uintptr_t request = clock_call ? r.rdx : r.rdi;
     uintptr_t remaining = clock_call ? r.r10 : r.rsi;
-    if (!space.readable(request, sizeof(Time))
-        || (remaining && !space.writable(remaining, sizeof(Time))))
-        return -EFAULT;
     Time time;
-    std::memcpy(&time, reinterpret_cast<void const *>(request), sizeof(time));
+    if (!Guest_access(space).load(request, time) || (remaining && !space.writable(remaining, sizeof(Time))))
+        return -EFAULT;
     if (time.seconds < 0 || time.nanoseconds < 0 || time.nanoseconds >= Nanoseconds_per_second
         || time.seconds > (INT64_MAX - time.nanoseconds) / Nanoseconds_per_second)
         return -EINVAL;
@@ -242,10 +236,9 @@ long sleep_call(Thread_state &thread, Registers const &r)
             return 0;
         if (thread.process->group_exiting || signal_ready(thread)) {
             if (remaining && !absolute) {
-                if (!space.writable(remaining, sizeof(Time)))
-                    return -EFAULT;
                 Time rest{left / Nanoseconds_per_second, left % Nanoseconds_per_second};
-                std::memcpy(reinterpret_cast<void *>(remaining), &rest, sizeof(rest));
+                if (!Guest_access(space).store(remaining, rest))
+                    return -EFAULT;
             }
             return -EINTR;
         }

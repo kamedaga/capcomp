@@ -2,6 +2,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
+#include <time.h>
+#include <sys/time.h>
+#include <sys/resource.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +27,161 @@ static void pipe_handler(int number) { if (number == SIGPIPE) ++pipe_signals; }
 static void require(int ok, char const *step)
 {
     if (!ok) { fprintf(stderr, "FAIL: exec %s (errno=%d)\n", step, errno); _exit(1); }
+}
+
+// syscallのポインタ検査を通らない通常のロード・ストアでも、保護と解除を確認する。
+// fork後に新規に割り当てて、CoW継承時のページャとは独立に検査する。
+static void check_page_permissions(void)
+{
+    for (int mode = 0; mode < 3; ++mode) {
+        int ready[2];
+        require(!pipe(ready), "page permission progress pipe");
+        pid_t child = fork();
+        require(child >= 0, "fork for page permissions");
+        if (!child) {
+            void *base = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            require(base != MAP_FAILED, "allocate private page");
+            volatile unsigned char *page = base;
+            require(!*page, "initial zero page");
+            for (unsigned i = 1; i < 17; ++i) {
+                *page = i;
+                require(!mprotect(base, 4096, PROT_READ) && *page == i, "downgrade keeps data");
+                require(!mprotect(base, 4096, PROT_READ | PROT_WRITE), "restore write permission");
+            }
+            *page = 42;
+            if (mode == 0)
+                require(!mprotect(base, 4096, PROT_READ) && *page == 42, "read-only page");
+            else if (mode == 1)
+                require(!mprotect(base, 4096, PROT_NONE), "remove all permissions");
+            else
+                require(!munmap(base, 4096), "remove private page");
+            // 準備中の予期しないSIGSEGVを成功と判定しない。
+            require(write(ready[1], "!", 1) == 1, "report protection ready");
+            if (mode == 0)
+                *page = 43;
+            else
+                (void)*page;
+            _exit(1);
+        }
+        close(ready[1]);
+        int status;
+        char marker;
+        require(waitpid(child, &status, 0) == child && WIFSIGNALED(status)
+                && WTERMSIG(status) == SIGSEGV && read(ready[0], &marker, 1) == 1,
+                "native page protection");
+        close(ready[0]);
+    }
+    puts("PASS: Private page permissions and unmapping.");
+}
+
+// 親は子から通知されたファイル末尾の範囲を使って例外を分類する。
+// 一度通知した範囲を保護変更・置換で取り消した場合も検査する。
+static void check_file_faults(void)
+{
+    enum { Beyond_eof, Denied, Replaced };
+    for (int mode = Beyond_eof; mode <= Replaced; ++mode) {
+        int ready[2];
+        require(!pipe(ready), "file fault progress pipe");
+        pid_t child = fork();
+        require(child >= 0, "fork for file fault");
+        if (!child) {
+            int fd = open("public.txt", O_RDONLY);
+            require(fd >= 0, "open short file");
+            void *base = mmap(NULL, 8192, PROT_NONE, MAP_PRIVATE, fd, 0);
+            require(base != MAP_FAILED && !close(fd), "map past EOF");
+            unsigned char *end = (unsigned char *)base + 4096;
+            require(!mprotect(base, 8192, PROT_READ), "allow read past EOF");
+            if (mode == Denied)
+                require(!mprotect(end, 4096, PROT_NONE), "deny read past EOF");
+            if (mode == Replaced)
+                require(mmap(end, 4096, PROT_NONE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS,
+                             -1, 0) == end, "replace page past EOF");
+            require(write(ready[1], "!", 1) == 1, "report file fault ready");
+            (void)*(volatile unsigned char *)end;
+            _exit(1);
+        }
+        close(ready[1]);
+        int status;
+        char marker;
+        require(waitpid(child, &status, 0) == child && WIFSIGNALED(status)
+                && WTERMSIG(status) == (mode == Beyond_eof ? SIGBUS : SIGSEGV)
+                && read(ready[0], &marker, 1) == 1, "file fault signal");
+        close(ready[0]);
+    }
+    puts("PASS: File faults after protection changes and replacement.");
+}
+
+// 同じフィルタ下で許可した時刻取得と、SIGSYSを要求した時刻取得を両方検査する。
+static void check_clock_filter(void)
+{
+    int ready[2];
+    require(!pipe(ready), "clock filter progress pipe");
+    pid_t child = fork();
+    require(child >= 0, "fork for clock filter");
+    if (!child) {
+        struct Insn { uint16_t op; uint8_t yes, no; uint32_t value; } code[] = {
+            {0x20, 0, 0, 0},                  // load seccomp_data.nr
+            {0x15, 0, 1, SYS_clock_gettime},  // if equal, trap
+            {0x06, 0, 0, 0x00030000},         // SECCOMP_RET_TRAP
+            {0x06, 0, 0, 0x7fff0000},         // SECCOMP_RET_ALLOW
+        };
+        struct { uint16_t count; struct Insn *data; } filter = {4, code};
+        require(!prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L), "set no new privileges");
+        require(prctl(PR_GET_NO_NEW_PRIVS, 0L, 0L, 0L, 0L) == 1, "get no new privileges");
+        require(!prctl(PR_SET_SECCOMP, 2L, &filter, 0L, 0L), "install clock filter");
+        // 追加のフィルタは引数を確認し、先に設定した制限も残す。
+        struct Insn args[] = {
+            {0x20, 0, 0, 0}, {0x15, 0, 3, SYS_write},
+            {0x20, 0, 0, 16}, {0x15, 1, 0, (uint32_t)ready[1]},
+            {0x06, 0, 0, 0x00030000}, {0x06, 0, 0, 0x7fff0000},
+        };
+        filter.count = sizeof args / sizeof *args;
+        filter.data = args;
+        require(!prctl(PR_SET_SECCOMP, 2L, &filter, 0L, 0L), "stack argument filter");
+        struct timespec ts;
+        struct timeval tv;
+        require(!syscall(SYS_gettimeofday, &tv, NULL), "allowed time syscall");
+        require(write(ready[1], "!", 1) == 1, "report clock filter ready");
+        syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts);
+        _exit(1);
+    }
+    close(ready[1]);
+    int status;
+    char marker;
+    require(waitpid(child, &status, 0) == child && WIFSIGNALED(status)
+            && WTERMSIG(status) == SIGSYS && read(ready[0], &marker, 1) == 1, "filtered clock syscall");
+    close(ready[0]);
+    puts("PASS: Clock calls respect seccomp.");
+}
+
+static void check_pending_stop(void)
+{
+    pid_t child = fork();
+    require(child >= 0, "fork for pending stop");
+    if (!child) {
+        // 独立したプロセスグループにし、親と同じセッションで停止・再開を繰り返す。
+        require(setpgid(0, 0) == 0 && signal(SIGTSTP, SIG_DFL) != SIG_ERR, "prepare job control");
+        sigset_t mask, pending;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGTSTP);
+        for (int i = 0; i < 3; ++i) {
+            require(sigprocmask(SIG_BLOCK, &mask, 0) == 0 && kill(getpid(), SIGTSTP) == 0,
+                    "queue blocked stop");
+            require(sigpending(&pending) == 0 && sigismember(&pending, SIGTSTP) == 1, "stop pending");
+            // 新たな送信がなくても、マスク解除だけで停止する。
+            require(sigprocmask(SIG_UNBLOCK, &mask, 0) == 0, "unblock stop");
+        }
+        _exit(0);
+    }
+    int status;
+    for (int i = 0; i < 3; ++i) {
+        require(waitpid(child, &status, WUNTRACED) == child && WIFSTOPPED(status)
+                && WSTOPSIG(status) == SIGTSTP, "observe unblocked stop");
+        require(kill(child, SIGCONT) == 0, "continue stopped child");
+    }
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "reap continued child");
+    puts("PASS: Repeated delivery of a blocked stop signal after unmasking.");
 }
 
 static void check_pipes(char const *program)
@@ -106,6 +266,54 @@ static void check_pipes(char const *program)
     puts("PASS: Pipes, duplicated endpoints, nonblocking vectors, atomic writes, fork/exec EOF, and SIGPIPE.");
 }
 
+static void check_child_proc(pid_t pid)
+{
+    char path[64], buf[1024], expected[96];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    int fd = open(path, O_RDONLY);
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    require(n > 0 && close(fd) == 0, "read child stat");
+    buf[n] = 0;
+    snprintf(expected, sizeof(expected), "%d (child worker) T %d ", pid, getpid());
+    require(!strncmp(buf, expected, strlen(expected)), "child name, state and parent");
+    snprintf(path, sizeof(path), "/proc/%d/status", pid);
+    fd = open(path, O_RDONLY);
+    n = read(fd, buf, sizeof(buf) - 1);
+    require(n > 0 && close(fd) == 0, "read child status");
+    buf[n] = 0;
+    snprintf(expected, sizeof(expected), "\nUid:\t%u\t%u\t", getuid(), geteuid());
+    require(strstr(buf, expected) != NULL, "child identity");
+}
+
+// 親が全員を作り終えるまで各子を待たせ、同時に保持した子を個別に回収する。
+static void check_concurrent_children(void)
+{
+    enum { Count = 10 };
+    pid_t children[Count];
+    int status;
+    for (int i = 0; i < Count; ++i) {
+        children[i] = fork();
+        require(children[i] >= 0, "fork concurrent children");
+        if (!children[i]) {
+            require(prctl(PR_SET_NAME, "child worker", 0L, 0L, 0L) == 0, "name child");
+            require(kill(getpid(), SIGSTOP) == 0, "stop concurrent child");
+            _exit(i);
+        }
+        require(waitpid(children[i], &status, WUNTRACED) == children[i]
+                && WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP, "observe stopped child");
+    }
+    check_child_proc(children[Count - 1]);
+    for (int i = Count - 1; i >= 0; --i) {
+        require(kill(children[i], SIGCONT) == 0, "resume concurrent child");
+        require(waitpid(children[i], &status, 0) == children[i]
+                && WIFEXITED(status) && WEXITSTATUS(status) == i, "reap concurrent children");
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/status", children[Count - 1]);
+    require(open(path, O_RDONLY) == -1 && errno == ENOENT, "reaped child disappears from proc");
+    puts("PASS: Concurrent children and process records.");
+}
+
 static void check_vfork(char const *program)
 {
     // 二つ目のleaseも調べ、slab途中のoffsetを共有時に落とさないことを確認する。
@@ -144,9 +352,72 @@ static void check_vfork(char const *program)
     puts("PASS: Vfork shared data and mappings, blocked the parent through failed exec, and released it on exec or exit.");
 }
 
+static unsigned ready_for_exec, exec_started;
+
+static void replace_group(char const *program)
+{
+    char pid[24];
+    snprintf(pid, sizeof(pid), "%d", (int)getpid());
+    char *args[] = {(char *)program, "parallel-exec", pid, NULL};
+    require(execve("public.txt", args, environ) == -1 && errno == ENOEXEC, "reject invalid threaded exec");
+    __atomic_store_n(&exec_started, 1, __ATOMIC_RELEASE);
+    // 失敗時は兄弟が動作し続け、成功時には新しいimageから古いstackに戻らない。
+    while (!__atomic_load_n(&ready_for_exec, __ATOMIC_ACQUIRE))
+        syscall(SYS_sched_yield);
+    execve(program, args, environ);
+    require(0, "threaded exec returned");
+}
+
+static void *wait_until_exec(void *compute)
+{
+    while (!__atomic_load_n(&exec_started, __ATOMIC_ACQUIRE))
+        syscall(SYS_sched_yield);
+    __atomic_store_n(&ready_for_exec, 1, __ATOMIC_RELEASE);
+    for (;;) {
+        if (compute)
+            __asm__ volatile("pause");
+        else
+            syscall(SYS_pause);
+    }
+    return NULL;
+}
+
+static void *worker_exec(void *program)
+{
+    replace_group(program);
+    return NULL;
+}
+
+static void check_threaded_exec(char const *program)
+{
+    for (int worker = 0; worker < 2; ++worker) {
+        pid_t pid = fork();
+        require(pid >= 0, "fork for threaded exec");
+        if (!pid) {
+            pthread_t thread;
+            pthread_attr_t attr;
+            require(!pthread_attr_init(&attr) && !pthread_attr_setstacksize(&attr, 65536)
+                    && !pthread_create(&thread, &attr, worker ? worker_exec : wait_until_exec, (void *)program),
+                    "start peer for exec");
+            if (worker)
+                wait_until_exec(NULL);
+            replace_group(program);
+        }
+        int status;
+        require(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 27,
+                "wait for threaded exec");
+    }
+    puts("PASS: Leader and worker exec, rollback and TID handoff.");
+}
+
 int main(int argc, char **argv)
 {
     char const *program = argc == 2 && !strcmp(argv[1], "native") ? argv[0] : "/bin/exec-probe";
+    if (argc == 3 && !strcmp(argv[1], "parallel-exec")) {
+        require(getpid() == atoi(argv[2]) && syscall(SYS_gettid) == getpid() && tls_value == 7,
+                "process identity after threaded exec");
+        return 27;
+    }
     int quota = argc == 2 && !strcmp(argv[1], "quota");
     if (argc == 2 && !strcmp(argv[1], "vfork-exec")) {
         require(vfork_value == 0 && tls_value == 7, "vfork exec initialized a new image");
@@ -203,6 +474,28 @@ int main(int argc, char **argv)
         puts("PASS: Exec preparation failure preserved the old image.");
         return 0;
     }
+    check_concurrent_children();
+    check_threaded_exec(program);
+    check_page_permissions();
+    void *reserved = mmap(NULL, 4096, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    require(reserved != MAP_FAILED && !madvise(reserved, 4096, MADV_DONTNEED)
+            && !munmap(reserved, 4096), "discard uncommitted reservation");
+    unsigned char *decommit = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    require(decommit != MAP_FAILED, "map anonymous page");
+    *decommit = 42;
+    require(!mprotect(decommit, 4096, PROT_NONE) && !madvise(decommit, 4096, MADV_DONTNEED)
+            && !mprotect(decommit, 4096, PROT_READ) && !*decommit && !munmap(decommit, 4096),
+            "discard inaccessible anonymous page");
+    check_file_faults();
+    struct rlimit data;
+    require(!syscall(SYS_getrlimit, RLIMIT_DATA, &data) && data.rlim_cur <= data.rlim_max,
+            "data segment limit");
+    struct timespec cpu;
+    require(!syscall(SYS_clock_gettime, CLOCK_THREAD_CPUTIME_ID, &cpu)
+            && cpu.tv_sec >= 0 && cpu.tv_nsec >= 0 && cpu.tv_nsec < 1000000000,
+            "thread CPU time");
+    check_clock_filter();
+    check_pending_stop();
     check_pipes(program);
     require(prctl(PR_GET_KEEPCAPS, 0L, 0L, 0L, 0L) == 1
             && prctl(PR_SET_KEEPCAPS, 0L, 0L, 0L, 0L) == 0, "parent keepcaps independent");

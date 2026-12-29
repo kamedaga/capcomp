@@ -11,9 +11,10 @@
 #include <fcntl.h>
 
 namespace Capcomp {
-// 転送するSOCK_SEQPACKETの端点ごとに通知を受け取る。
+// 転送する socketpair の端点ごとに通知を受け取る。
 // 同じIPCで本体のfdも送れるよう、待機者用のslot数を制限する。
 static constexpr size_t Packet_waiters = 8;
+
 
 // 両端をまとめて渡すときは、通知先とリングを一度だけ送る。
 // 先行するfdの番号を1始まりで記録し、各端点のフラグだけを個別に転送する。
@@ -32,11 +33,11 @@ static size_t socket_ref(l4_umword_t word)
     return (word & 0xff) == unsigned(File_object::Kind::Socket) ? word >> 9 : 0;
 }
 
-static size_t rights_cap_count(File_object::Kind kind)
+static size_t rights_cap_count(File_object::Kind kind, bool stream)
 {
     switch (kind) {
     case File_object::Kind::Drm: return 1;
-    case File_object::Kind::Socket: return 3 + Packet_waiters + Readiness_observers;
+    case File_object::Kind::Socket: return 3 + Packet_waiters + Readiness_observers + stream;
     case File_object::Kind::Memfd: return Memfd_caps + 1;
     case File_object::Kind::Eventfd: return Eventfd_caps;
     case File_object::Kind::Pipe_read:
@@ -49,7 +50,8 @@ size_t fd_cap_count(Transferred_fds const &files)
 {
     size_t count = 0;
     for (size_t i = 0; i < files.size(); ++i)
-        count += socket_ref(files, i) ? 1 : rights_cap_count(files[i]->object->kind);
+        count += socket_ref(files, i) ? 1 : rights_cap_count(files[i]->object->kind,
+            files[i]->object->socket && files[i]->object->socket->type == Socket_stream);
     return count;
 }
 
@@ -57,7 +59,8 @@ size_t fd_cap_count(l4_umword_t const *words, size_t count)
 {
     size_t caps = 0;
     for (size_t i = 0; i < count; ++i)
-        caps += socket_ref(words[Fd_words * i]) ? 1 : rights_cap_count(static_cast<File_object::Kind>(words[Fd_words * i] & 0xff));
+        caps += socket_ref(words[Fd_words * i]) ? 1 : rights_cap_count(
+            static_cast<File_object::Kind>(words[Fd_words * i] & 0xff), words[Fd_words * i + 1] & 2);
     return caps;
 }
 
@@ -88,14 +91,19 @@ long prepare_fd_transfer(Transferred_fds const &files, L4::Cap<L4Re::Mem_alloc> 
                 return -EOPNOTSUPP;
         } else if (object.socket) {
             auto &pair = *object.socket;
-            if (transport != Fd_transport::Delegated || pair.type != Socket_seqpacket
-                || pair.local_gate.is_valid())
+            if (transport != Fd_transport::Delegated || (pair.type != Socket_seqpacket && pair.type != Socket_stream)
+                || (pair.local_gate.is_valid() && !socket_ref(files, i)))
                 return -EOPNOTSUPP;
-            if (!socket_ref(files, i)) {
+            // 委譲で受け取った端点は既に通知用のcapを持つ。転送時は同じものを渡す。
+            if (!socket_ref(files, i) && pair.owner_id != Delegated_owner) {
                 if (pair.owner_id)
                     return -EOPNOTSUPP;
                 if (pair.event.prepare(Packet_waiters) < 0 || pair.readiness.prepare() < 0)
                     return -ENOMEM;
+                if (pair.type == Socket_stream) {
+                    long error = ensure_socket_gate(pair);
+                    if (error < 0) return error;
+                }
                 pair.owner_id = pair.event.owner_id = native_pid();
             }
         } else if (object.kind == File_object::Kind::Memfd) {
@@ -127,11 +135,13 @@ void encode_fds(l4_umword_t *words, Transferred_fds const &files)
     for (size_t i = 0; i < files.size(); ++i) {
         auto const &object = *files[i]->object;
         words[0] = unsigned(object.kind) | (object.terminal ? 0x100 : 0) | (socket_ref(files, i) << 9);
-        // ソケットにはファイル長がないので、同じ欄で端点番号を渡す。
-        words[1] = object.socket ? object.socket_side : object.size;
+        // 長さを使わない socketpair は bit 0 に端点番号、bit 1 にストリーム種別を格納。
+        words[1] = object.size;
+        if (object.socket)
+            words[1] = object.socket_side | (object.socket->type == Socket_stream ? 2U : 0U);
         if (object.kind == File_object::Kind::Memfd)
             words[1] = memfd_size(*object.shared_backing);
-        words[2] = object.inode;
+        words[2] = object.socket && object.socket->type == Socket_stream ? object.socket->owner() : object.inode;
         words += Fd_words;
     }
 }
@@ -190,6 +200,8 @@ void write_fd_caps(l4_umword_t *items, Transferred_fds const &files)
                 add(pair.event.semaphores[i].get(), L4_CAP_FPAGE_RWS);
             for (auto const &irq : pair.readiness.capabilities())
                 add(irq.get(), L4_CAP_FPAGE_RS);
+            if (pair.type == Socket_stream)
+                add(pair.local_gate.get(), L4_CAP_FPAGE_RS);
         }
         if (object.pipe)
             for (auto const &irq : object.pipe->readiness.capabilities())
@@ -230,10 +242,9 @@ struct Received_caps {
     }
 };
 
-long receive_packet_socket(Received_caps &caps, size_t side, std::shared_ptr<File_description> &description)
+long receive_socket_pair(Received_caps &caps, unsigned side, unsigned type,
+                         std::shared_ptr<File_description> &description)
 {
-    if (side > 1)
-        return -EINVAL;
     auto pair = std::make_shared<Socket_pair>();
     pair->page.cap = caps.take<L4Re::Dataspace>(0);
     pair->event.page.cap = caps.take<L4Re::Dataspace>(2);
@@ -245,8 +256,8 @@ long receive_packet_socket(Received_caps &caps, size_t side, std::shared_ptr<Fil
         pair->event.semaphores[i] = caps.take<L4::Semaphore>(3 + i);
     pair->readiness.restore(pair->state().readiness, caps.observers(3 + Packet_waiters));
     // 独立したTaskではPIDが重なるので、転送先にはfamily PIDの範囲外の番号を使う。
-    pair->owner_id = pair->event.owner_id = UINT32_MAX - 1;
-    pair->type = Socket_seqpacket;
+    pair->owner_id = pair->event.owner_id = Delegated_owner;
+    pair->type = type;
     description = make_socket_description(pair, side, 0);
     return description ? 0 : -EMFILE;
 }
@@ -256,7 +267,9 @@ long decode_fds(l4_umword_t const *words, size_t count, Cap_slots caps, size_t f
                 std::shared_ptr<Process_family> const &family, Transferred_fds &files,
                 Fd_transport transport, uint32_t remote_owner)
 {
-    if (count > Max_transferred_fds || first_cap > caps.size || fd_cap_count(words, count) > caps.size - first_cap)
+    if ((transport != Fd_transport::Delegated && count > Max_transferred_fds)
+        || first_cap > caps.size || count > caps.size - first_cap
+        || fd_cap_count(words, count) > caps.size - first_cap)
         return -EINVAL;
     for (size_t i = 0; i < count; ++i, words += Fd_words) {
         Received_caps received{caps.data, first_cap};
@@ -268,7 +281,7 @@ long decode_fds(l4_umword_t const *words, size_t count, Cap_slots caps, size_t f
         file->size = words[1];
         file->inode = words[2];
         size_t ref = socket_ref(words[0]);
-        first_cap += ref ? 1 : rights_cap_count(file->kind);
+        first_cap += ref ? 1 : rights_cap_count(file->kind, words[1] & 2);
         if (transport != Fd_transport::Delegated &&
             (file->kind == File_object::Kind::Drm || file->kind == File_object::Kind::Socket ||
              file->kind == File_object::Kind::Temporary))
@@ -297,20 +310,25 @@ long decode_fds(l4_umword_t const *words, size_t count, Cap_slots caps, size_t f
             break;
         }
         case File_object::Kind::Socket: {
+            if (ref > i || words[1] > 3) return -EINVAL;
+            unsigned side = words[1] & 1;
+            unsigned type = words[1] & 2 ? Socket_stream : Socket_seqpacket;
             if (ref) {
-                if (ref > i || words[1] > 1)
-                    return -EINVAL;
                 auto const &socket = files[files.size() - i + ref - 1]->object->socket;
-                if (!socket)
+                if (!socket || socket->type != type)
                     return -EINVAL;
-                description = make_socket_description(socket, words[1], 0);
+                description = make_socket_description(socket, side, 0);
                 if (!description)
                     return -EMFILE;
                 break;
             }
-            long result = receive_packet_socket(received, words[1], description);
-            if (result < 0)
-                return result;
+            long result = receive_socket_pair(received, side, type, description);
+            if (result < 0) return result;
+            if (type == Socket_stream) {
+                auto gate = received.take<L4::Ipc_gate>(3 + Packet_waiters + Readiness_observers);
+                result = connect_delegated_stream(description->object->socket, words[2], std::move(gate));
+                if (result < 0) return result;
+            }
             break;
         }
         case File_object::Kind::Memfd: {

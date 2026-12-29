@@ -32,9 +32,9 @@ void *receive_events(void *)
     for (;;) {
         l4_umword_t label = 0;
         auto tag = l4_ipc_wait(l4_utcb(), &label, L4_IPC_NEVER);
-        runtime_lock();
+        lock_state(State_domain::Files);
         if (receiver_stopping) {
-            runtime_unlock();
+            unlock_state();
             return nullptr;
         }
         if (!l4_msgtag_has_error(tag)) {
@@ -44,7 +44,7 @@ void *receive_events(void *)
             if (it != registrations.end())
                 it->source->received();
         }
-        runtime_unlock();
+        unlock_state();
     }
 }
 
@@ -225,7 +225,7 @@ void Readiness_source::notify(uint32_t events)
                 irqs[i]->trigger();
             }
     if (!watches.empty() || waiters)
-        runtime_notify();
+        notify_state_change();
 }
 
 void Readiness_source::received()
@@ -233,7 +233,7 @@ void Readiness_source::received()
     uint32_t events = device.is_valid() ? Ready_read : __atomic_exchange_n(&shared->pending[slot], 0, __ATOMIC_ACQ_REL);
     queue_local(events);
     bound->unmask();
-    runtime_notify();
+    notify_state_change();
 }
 
 Readiness_source *readiness_source(File_description &file)
@@ -305,10 +305,10 @@ Readiness_caps import_readiness(l4_cap_idx_t first)
 
 void finish_readiness_receiver()
 {
-    runtime_lock();
+    lock_state();
     receiver_stopping = true;
     bool started = receiver_started;
-    runtime_unlock();
+    unlock_state();
     if (started) {
         l4_ipc_send(receiver.cap(), l4_utcb(), l4_msgtag(0, 0, 0, 0), L4_IPC_NEVER);
         pthread_join(receiver_thread, nullptr);

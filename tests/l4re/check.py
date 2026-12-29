@@ -9,6 +9,7 @@ from log import normalize
 
 CASES = {
     "module": ("module",),
+    "migration": ("placement", "migration"),
     "all": ("dynamic", "files", "pthread", "db-full", "db-hide",
             "cap-ok", "no-out", "no-file", "low-mem", "no-mem", "no-proc", "lo-proc"),
     "dynamic": ("dynamic",),
@@ -67,6 +68,13 @@ def validate(text, selected, work):
     require(sorted(results) == sorted((name, str(EXIT_STATUS.get(name, 0))) for name in expected),
             "Missing, failed, or unexpected guest tasks")
     require(DONE.findall(text) == [(str(len(expected)), "0")], "Incomplete suite")
+    if selected == "migration":
+        require("sched online=f mode=place" in text, "Initial placement mode not enabled")
+        require("placement masks pinned=2 flexible=2" in text, "Unexpected migration in placement mode")
+        require("sched online=f mode=balance" in text, "Dynamic balancing not enabled")
+        require("migration masks pinned=2 flexible=a" in text, "Unexpected CPU assignment")
+        print("PASS: Only the eligible worker migrated from CPU 1 to CPU 3.")
+        return
     if selected == "module":
         require("PASS: Runtime modules initialized" in text, "Runtime module failed")
         print("PASS: Two modules, cross-module functions, data, TLS and constructor order.")
@@ -88,10 +96,28 @@ def validate(text, selected, work):
             require("PASS: File operations, private mappings, zeroing, partial protection, and unmapping." in actual,
                     "Resource operations failed")
         elif case == "pthread":
+            require("PASS: x87, MXCSR and XMM across syscall, signal return, fork and clone." in actual,
+                    "Guest floating point state corrupted")
+            require("PASS: GS across syscalls, thread switches and fork." in actual, "Guest GS corrupted")
+            require("PASS: Signal interruption and fork during Unix socket read." in actual,
+                    "Socket wait across process control failed")
+            require("PASS: Concurrent Unix socket streams and EOF." in actual, "Unix stream concurrency failed")
+            require("PASS: Concurrent noreplace and mprotect against fixed replacement." in actual,
+                    "Competing mmap and mprotect failed")
+            require("PASS: Concurrent guest access, mprotect, munmap and fixed remap." in actual,
+                    "Concurrent memory access failed")
             require("PASS: Pthread create/join, private TLS, mutex, condition variable, and futex." in actual,
                     "Thread operations failed")
             require("PASS: Async signal preserved GPR, flags, XMM, red zone, and TLS." in actual,
                     "Asynchronous signal state was corrupted")
+            require(re.search(r"\blseek=200\b", diagnostic), "Worker syscalls lost or double counted")
+            require("PASS: Fork with a computing peer and separate private and process signals." in actual,
+                    "Concurrent fork and signal delivery failed")
+            require("PASS: Two waiters reaped one child exactly once." in actual, "Competing waitpid failed")
+            tids = re.search(r"gettid_cached=(\d+)", diagnostic)
+            require(tids and int(tids[1]) >= 200, "Worker cached TID calls lost")
+            cached = re.search(r"getpid_cached=(\d+)", diagnostic)
+            require(cached and int(cached[1]) >= 200, "Worker fast-path calls lost")
         elif case.startswith("db-"):
             secret = "readable" if case == "db-full" else "hidden"
             require(f"PASS: route=shim public=readable secret={secret}" in actual, f"Shim policy failed: {case}")

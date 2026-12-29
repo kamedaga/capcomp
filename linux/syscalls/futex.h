@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../task.h"
+#include "wait_queue.h"
 #include <l4/sys/semaphore>
 
 namespace Capcomp {
@@ -19,6 +20,7 @@ struct Shared_futex {
     };
     static_assert(sizeof(State) <= Page_size, "共有待機表は1ページに収める");
 
+    Wait_queue local;
     Local_dataspace page;
     // forkで別Taskに公開する時点で、待機slotごとの通知先を作る。
     std::array<L4Re::Util::Unique_cap<L4::Semaphore>, Max_waiters> semaphores;
@@ -30,8 +32,9 @@ struct Shared_futex {
     long prepare(size_t count = Max_waiters);
 };
 
-// runtime mutex保持中に、signal・停止・終了で中断すべきnative待機を通知する。
+// Processロック保持中に、signal・停止・終了で中断すべきnative待機を通知する。
 void notify_shared_futex_interrupts();
+long wait_semaphore(Thread_state &thread, L4::Cap<L4::Semaphore> semaphore, l4_timeout_t timeout);
 long wait_native_notification(Thread_state &thread, L4::Cap<L4::Semaphore> semaphore);
 long wait_shared_event(Thread_state &thread, Shared_futex &futex, uint32_t *sequence, uint32_t expected,
                        timespec const *deadline = nullptr);

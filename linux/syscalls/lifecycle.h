@@ -1,36 +1,27 @@
 #pragma once
 
 #include "../task.h"
-#include <l4/sys/types.h>
-#include <pthread.h>
-#include <ctime>
+#include "execution.h"
 
 namespace Capcomp {
-// 状態操作はこのmutexで直列化する。futex・wait・生成待ちでは必ず解放してから眠る。
-extern pthread_mutex_t runtime_mutex;
-extern pthread_cond_t runtime_changed;
-void initialize_scheduling();
-void runtime_lock();
-void runtime_unlock();
-void runtime_wait();
-int runtime_wait_until(timespec const &deadline);
-void runtime_notify();
+// Thread_stateやFDを参照しない処理だけを対象とする。Syscallのままなので
+// forkはこの処理の完了を待つ。並行する写像変更はGuest_accessの解放を待つ。
+template<typename Operation>
+long with_guest_memory(Address_space &space, Operation operation)
+{
+    bool parallel = space.execution_threads > 1;
+    long result;
+    {
+        Guest_access access(space);
+        if (parallel)
+            unlock_state();
+        result = operation(access);
+    }
+    if (parallel)
+        lock_state();
+    return result;
+}
 
-// runtime mutexを保持して条件を確認し、同じmutexの下で待機・通知する。
-// 通常の起床先は対象の待機列に限り、signal・停止・終了は別途割り込ませる。
-class Wait_queue {
-    pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
-public:
-    Wait_queue() = default;
-    Wait_queue(Wait_queue const &) = delete;
-    Wait_queue &operator=(Wait_queue const &) = delete;
-    ~Wait_queue() { pthread_cond_destroy(&changed); }
-    int wait(Thread_state &thread, timespec const *deadline = nullptr);
-    void notify() { pthread_cond_broadcast(&changed); }
-};
-
-long cpu_mask(l4_umword_t &mask);
-long create_native_thread(pthread_t *id, void *(*entry)(void *), void *argument, uint32_t guest_tid = 0);
 void register_thread(Thread_state &thread);
 void publish_file_faults(Thread_state &thread);
 
@@ -47,6 +38,7 @@ void release_vfork(Process_state &process);
 void drain_native_children();
 void child_exited(Process_state &parent, Child_task &child, int status, int signal = 0);
 long clone_shared(Thread_state &thread, Registers const &registers);
+void retire_exec_peers(Thread_state &thread);
 void exit_thread(Thread_state &thread, int status, bool group);
 extern "C" [[noreturn]] void capcomp_abort_thread(Thread_state *thread);
 void finish_runtime();

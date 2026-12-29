@@ -59,7 +59,7 @@ void wait_input()
         ++deadline.tv_sec;
         deadline.tv_nsec -= 1000000000;
     }
-    runtime_wait_until(deadline);
+    wait_state_change_until(deadline);
 }
 
 unsigned input_signal(Linux_termios const &attributes, unsigned char c)
@@ -192,11 +192,12 @@ void poll_terminal()
         l4_vcon_write(input_console.cap(), echo + offset, chunk);
         offset += chunk;
     }
-    runtime_notify();
+    notify_state_change();
 }
 
 long terminal_read(Thread_state &thread, File_description &file, uintptr_t buffer, size_t size)
 {
+    Process_guard guard;
     if ((__atomic_load_n(&file.status_flags(), __ATOMIC_RELAXED) & O_ACCMODE) == O_WRONLY)
         return -EBADF;
     if (!size)
@@ -217,8 +218,12 @@ long terminal_read(Thread_state &thread, File_description &file, uintptr_t buffe
                 size_t available = terminal.attributes.local & Canonical ? terminal.ready : terminal.used;
                 size_t bytes = std::min(size, available);
                 if (bytes) {
+                    Guest_access access(*thread.process->address_space);
+                    auto dest = static_cast<unsigned char *>(access.output(buffer, bytes));
+                    if (!dest)
+                        return -EFAULT;
                     for (size_t i = 0; i < bytes; ++i)
-                        reinterpret_cast<unsigned char *>(buffer)[i] = terminal.input[(terminal.head + i) % sizeof(terminal.input)];
+                        dest[i] = terminal.input[(terminal.head + i) % sizeof(terminal.input)];
                     terminal.head = (terminal.head + bytes) % sizeof(terminal.input);
                     terminal.used -= bytes;
                     terminal.ready -= std::min<size_t>(terminal.ready, bytes);
@@ -242,6 +247,7 @@ long terminal_read(Thread_state &thread, File_description &file, uintptr_t buffe
 
 long terminal_write(Thread_state &thread, File_description &file, uintptr_t buffer, size_t size)
 {
+    Process_guard guard;
     if ((__atomic_load_n(&file.status_flags(), __ATOMIC_RELAXED) & O_ACCMODE) == O_RDONLY)
         return -EBADF;
     uint32_t output;
@@ -258,21 +264,24 @@ long terminal_write(Thread_state &thread, File_description &file, uintptr_t buff
             return written ? static_cast<long>(written) : -EINTR;
         char bytes[Terminal_write_size];
         // IPC中に同じアドレス空間の別threadがmunmapできるため、次に読む範囲を再検査する。
-        if (!thread.process->address_space->readable(buffer + written, std::min(size - written, sizeof(bytes))))
-            return written ? static_cast<long>(written) : -EFAULT;
-        size_t used = 0;
-        size_t copied = 0;
-        while (written + copied < size && used + 2 <= sizeof(bytes)) {
-            char c = reinterpret_cast<char const *>(buffer)[written + copied++];
-            constexpr uint32_t Convert_newline = Postprocess_output | Nl_to_crnl;
-            if (c == '\n' && (output & Convert_newline) == Convert_newline)
-                bytes[used++] = '\r';
-            bytes[used++] = c;
+        size_t used = 0, copied = 0;
+        {
+            Guest_access access(*thread.process->address_space);
+            auto src = static_cast<char const *>(access.input(buffer + written, std::min(size - written, sizeof(bytes))));
+            if (!src)
+                return written ? static_cast<long>(written) : -EFAULT;
+            while (written + copied < size && used + 2 <= sizeof(bytes)) {
+                char c = src[copied++];
+                constexpr uint32_t Convert_newline = Postprocess_output | Nl_to_crnl;
+                if (c == '\n' && (output & Convert_newline) == Convert_newline)
+                    bytes[used++] = '\r';
+                bytes[used++] = c;
+            }
         }
         // 遅いserial出力中も端末入力・signal制御を進める。IPCには退避済みのbytesだけを渡す。
-        runtime_unlock();
+        unlock_state();
         long result = l4_vcon_write(file.object->console.cap(), bytes, used);
-        runtime_lock();
+        lock_state();
         if (result != static_cast<long>(used))
             return written ? static_cast<long>(written) : -EIO;
         written += copied;
@@ -305,7 +314,7 @@ long terminal_ioctl(Thread_state &thread, Registers const &r)
         if (r.rsi == Set_attributes_flush)
             clear_input(terminal);
         __atomic_add_fetch(&state.terminal_generation, 1, __ATOMIC_RELEASE);
-        runtime_notify();
+        notify_state_change();
         return 0;
     case Get_foreground_group:
     case Get_session:

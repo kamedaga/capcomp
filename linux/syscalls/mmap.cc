@@ -1,7 +1,9 @@
 #include "lifecycle.h"
 #include "futex.h"
 #include "memfd.h"
+#include <l4/re/env>
 #include "drm.h"
+#include "../elf_image.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -82,10 +84,12 @@ long choose_address(Address_space &space, uintptr_t requested, size_t size,
         if (!space.managed_range(requested, size))
             return -EACCES;
         address = requested;
-        if (options & Fixed_noreplace)
-            for (auto const &span : space.mappings.spans)
-                if (address < span.end() && span.address < address + size)
-                    return -EEXIST;
+        if (options & Fixed_noreplace) {
+            auto i = space.mappings.first_overlap(address);
+            auto const &spans = space.mappings.spans;
+            if (i < spans.size() && spans[i].address < address + size)
+                return -EEXIST;
+        }
         return 0;
     }
     uintptr_t hint = requested & ~(Page_size - 1);
@@ -118,6 +122,7 @@ long map_memory(Thread_state &thread, Registers const &r)
     if (thread.process->vfork_active)
         return -EOPNOTSUPP;
     auto &space = *thread.process->address_space;
+    Vm_timer timer(space.vm_profile.mmap);
     size_t size;
     unsigned flags;
     if (!rounded_size(r.rsi, size))
@@ -140,10 +145,18 @@ long map_memory(Thread_state &thread, Registers const &r)
     if ((r.r9 & (Page_size - 1)) || r.r9 > INT64_MAX || (anonymous && r.r9))
         return -EINVAL;
     uintptr_t address;
-    // x86-64のARTはJITデータの絶対番地を符号拡張するdisp32で参照する。
-    // 番地指定のない写像は高位に寄せ、低位の連続領域を残す。
-    uintptr_t hint = !r.rdi && !fixed && (space.jit_cache || (!flags && switch_guest_gs))
-                     ? Mmap_large_start : r.rdi;
+    // 低位2 GiBはJITのdisp32用に残す。小さなスタック予約は4 GiB未満に置き、
+    // 同じ領域のTLSをGDTで切り替える。明示された番地や大きな予約は移動しない。
+    constexpr size_t Stack_reservation_limit = 8 * 1024 * 1024;
+    uintptr_t hint = r.rdi;
+    if (!hint && !fixed) {
+        if (switch_guest_gs && anonymous && !shared && size <= Stack_reservation_limit
+            && (!flags || (r.r10 & Stack_mapping)))
+            hint = space.upper32.address;
+        else if (space.jit_cache || (!flags && switch_guest_gs))
+            hint = Mmap_large_start;
+    }
+    auto revision = space.mappings.revision;
     long result = choose_address(space, hint, size, r.r10, address);
     if (result < 0)
         return result;
@@ -169,11 +182,13 @@ long map_memory(Thread_state &thread, Registers const &r)
     }
     if ((!shared || anonymous) && !space.memory.is_valid())
         return -EACCES;
+    std::shared_ptr<File_object> immutable_source;
     unsigned char const *source = nullptr;
     size_t copied = 0;
     size_t physical = size;
     std::string path;
     std::shared_ptr<Memory_backing> shared_backing;
+    bool private_rom = false;
     if (!anonymous) {
         auto fd = thread.files->get(static_cast<uint32_t>(r.r8));
         if (fd && (fd->flags & Linux_o_path))
@@ -193,6 +208,7 @@ long map_memory(Thread_state &thread, Registers const &r)
             path = "/" + names[file.inode - 1];
         bool memfd = file.kind == File_object::Kind::Memfd;
         size_t file_size = memfd ? memfd_size(*file.shared_backing) : file.size;
+        size_t rounded_file = (file_size + Page_size - 1) & ~(Page_size - 1);
         if (shared) {
             if ((flags & PF_X) && (!memfd || !empty_code_cache(space, file, r.r9, size)))
                 return -EOPNOTSUPP;
@@ -204,10 +220,22 @@ long map_memory(Thread_state &thread, Registers const &r)
             shared_backing = file.shared_backing;
             if (r.r9 > SIZE_MAX - size)
                 return -EOVERFLOW;
+        } else if (!memfd && !(flags & (PF_W | PF_X)) && thread.filesystem->root->immutable
+                   && !file.ram_attrs && size >= Large_file_mapping
+                   && r.r9 < file_size && size <= rounded_file - size_t(r.r9)) {
+            // 読み取り専用の不変ファイルMAP_PRIVATEはROMを共有し、書込み/実行への変更時にだけ複製する。
+            result = shared_rom_backing(file, space.memory);
+            if (result < 0)
+                return linux_error(result);
+            shared_backing = file.shared_backing;
+            private_rom = true;
         } else {
             if (r.r9 < file_size) {
                 copied = std::min(size, file_size - size_t(r.r9));
                 source = file.data + r.r9;
+                // closeやFDの再利用後も、コピー元の不変ROMを保持する。
+                if (!memfd && !file.ram_attrs && thread.filesystem->root->immutable)
+                    immutable_source = fd->object;
             }
             physical = (copied + Page_size - 1) & ~(Page_size - 1);
         }
@@ -219,6 +247,7 @@ long map_memory(Thread_state &thread, Registers const &r)
         // fdと同じ実体を参照する。close後もmappingがcapを保持する。
         Guest_mapping mapping{address, size, size_t(r.r9), flags, std::move(shared_backing)};
         mapping.prepared = flags & PF_X;
+        mapping.private_rom = private_rom;
         mapping.label = std::move(path);
         result = change_mappings(space, address, size, space.mappings.replace(address, size, &mapping), fixed);
         if (result < 0)
@@ -231,19 +260,23 @@ long map_memory(Thread_state &thread, Registers const &r)
     bool reused = false;
     auto backing = std::make_shared<Memory_backing>();
     backing->file = !anonymous;
-    // PROT_NONEの匿名予約は内容を持たない。アクセス可能になった区間だけ実体を確保する。
-    if (shared || !(anonymous && !flags))
+    // 共有実体や可変ファイルは状態ロック下で扱う。未公開のprivate実体は
+    // 確保・初期化・命令走査が終わるまで他スレッドから参照できない。
+    bool parallel = space.execution_threads > 1 && !shared && (anonymous || immutable_source);
+    bool file_cow = immutable_source && !(flags & PF_X)
+        && backing->try_file_cow(space.memory, immutable_source->dataspace, r.r9, copied, parallel);
+    if (!file_cow && (shared || !anonymous || flags))
         result = backing->create(physical, space.memory, source, copied,
-                                 shared ? nullptr : &space.memory_pool, &reused);
+                                 shared ? nullptr : &space.memory_pool, &reused, parallel);
     if (result == -L4_ENOMEM || result == -L4_ENOSPC) {
         // 使用中のslabには触らず、失敗したleaseと完全に未使用の実体だけ回収する。
         backing.reset();
         reused = false;
         if (space.memory_pool.reclaim()) {
-            ++thread.process->counters.mmap_evictions;
+            ++thread.counters.mmap_evictions;
             backing = std::make_shared<Memory_backing>();
             backing->file = !anonymous;
-            result = backing->create(physical, space.memory, source, copied);
+            result = backing->create(physical, space.memory, source, copied, nullptr, nullptr, parallel);
         }
     }
     if (result >= 0 && shared) {
@@ -252,12 +285,26 @@ long map_memory(Thread_state &thread, Registers const &r)
         backing->shared_futex = std::make_shared<Shared_futex>();
         result = backing->shared_futex->page.allocate(Page_size, space.memory);
     }
+    // 専用の1ページは分割されず、forkまでは実体を取り消す所有者もいない。
     bool allocated = result >= 0;
+    if (allocated && anonymous && !shared && flags && !(flags & PF_X) && size == Page_size)
+        backing->direct_page = true;
     Guest_mapping mapping{address, size, 0, flags, std::move(backing)};
     mapping.label = std::move(path);
     mapping.file_base = anonymous ? 0 : r.r9;
-    if (result >= 0)
-        result = prepare_executable(space, mapping, true);
+    if (result >= 0 && (flags & PF_X)) {
+        size_t start = immutable_source && source
+            ? capcomp_elf_code_start(source, immutable_source->size - r.r9, size) : 0;
+        result = prepare_executable(space, mapping, true, parallel, start);
+    }
+    if (result >= 0 && space.mappings.revision != revision) {
+        // 空き番地もMAP_FIXED_NOREPLACEも、最後のロック再取得後に確定する。
+        long error = choose_address(space, hint, size, r.r10, address);
+        if (error < 0)
+            return error;
+        result = space.arena(address, size).reserve();
+        mapping.address = address;
+    }
     if (result >= 0)
         result = change_mappings(space, address, size,
                                  space.mappings.replace(address, size, &mapping), fixed);
@@ -269,7 +316,7 @@ long map_memory(Thread_state &thread, Registers const &r)
         return linux_error(result);
     }
     if (reused)
-        ++thread.process->counters.mmap_reuses;
+        ++thread.counters.mmap_reuses;
     publish_file_faults(thread);
     return static_cast<long>(address);
 }
@@ -342,7 +389,7 @@ long remap_memory(Thread_state &thread, Registers const &r)
         return linux_error(result);
     result = change_mappings(space, src, size, layout.replace(src, size));
     if (result < 0) {
-        if (change_mappings(space, dst, requested, std::move(original)) < 0)
+        if (change_mappings(space, dst, requested, {0, layout.spans.size(), std::move(original)}) < 0)
             fail("Cannot roll back mremap");
         return linux_error(result);
     }
@@ -350,21 +397,22 @@ long remap_memory(Thread_state &thread, Registers const &r)
     return dst;
 }
 
-long memory_residency(Thread_state &thread, Registers const &r)
+long memory_residency(Address_space const &space, Guest_access const &access, Registers const &r)
 {
     if (r.rdi % Page_size)
         return -EINVAL;
     if (!r.rsi)
         return 0;
-    auto &space = *thread.process->address_space;
     size_t size;
     if (!rounded_size(r.rsi, size) || size > UINTPTR_MAX - r.rdi || !space.mappings.covers(r.rdi, size))
         return -ENOMEM;
-    if (!space.writable(r.rdx, size / Page_size))
+    auto vec = static_cast<unsigned char *>(access.output(r.rdx, size / Page_size));
+    if (!vec)
         return -EFAULT;
     // Dataspaceの実体は先に確保済み。未実体化の予約とファイル末尾以降は区別する。
-    auto vec = reinterpret_cast<unsigned char *>(r.rdx);
-    for (auto const &span : space.mappings.spans) {
+    auto const &spans = space.mappings.spans;
+    for (size_t i = space.mappings.first_overlap(r.rdi); i < spans.size() && spans[i].address < r.rdi + size; ++i) {
+        auto const &span = spans[i];
         uintptr_t end = std::min(span.end(), uintptr_t(r.rdi + size));
         for (auto pos = std::max(span.address, uintptr_t(r.rdi)); pos < end; pos += Page_size)
             vec[(pos - r.rdi) / Page_size] = pos - span.address < span.mapped_size();
@@ -409,13 +457,22 @@ long lock_memory(Thread_state &thread, Registers const &r, bool lock)
     // 穴や実体のない予約を除き、ロックは仮想ページ単位で一度だけ数える。
     if (!layout.covers(start, size, 0, true))
         return -ENOMEM;
-    auto next = layout.modify(start, size, [lock](auto &span) { span.locked = lock; });
-    layout.coalesce(next);
-    if (next.size() > Max_mappings)
+    auto edit = layout.modify(start, size, [lock](auto &span) { span.locked = lock; });
+    Mapping_write write(space.mapping_lock);
+    if (!layout.prepare(edit))
         return -ENOMEM;
-    if (lock && locked_bytes(space, next) > thread.process->memlock[0])
-        return thread.process->memlock[0] ? -ENOMEM : -EPERM;
-    layout.commit(next);
+    if (lock) {
+        auto total = locked_bytes(space, layout.spans);
+        for (size_t i = edit.first; i < edit.last; ++i)
+            if (layout.spans[i].locked)
+                total -= layout.spans[i].size;
+        for (auto const &span : edit.next)
+            if (span.locked)
+                total += span.size;
+        if (total > thread.process->memlock[0])
+            return thread.process->memlock[0] ? -ENOMEM : -EPERM;
+    }
+    layout.commit(edit);
     return 0;
 }
 
@@ -432,13 +489,13 @@ long advise_memory(Thread_state &thread, Registers const &r)
     size_t size = (r.rsi + Page_size - 1) & ~(Page_size - 1);
     if (size > UINTPTR_MAX - r.rdi || !layout.covers(r.rdi, size))
         return -ENOMEM;
+    Mapping_write write(thread.process->address_space->mapping_lock);
     if (inheritance) {
         // 継承属性はDataspaceではなく区間に付く。同じ実体の別の写像には影響させない。
         auto spans = layout.modify(r.rdi, size, [&](auto &span) {
             span.dont_fork = r.rdx == Linux_madv_dontfork;
         });
-        layout.coalesce(spans);
-        if (spans.size() > Max_mappings)
+        if (!layout.prepare(spans))
             return -ENOMEM;
         layout.commit(spans);
         return 0;
@@ -451,7 +508,7 @@ long advise_memory(Thread_state &thread, Registers const &r)
             continue;
         if (span.locked)
             return -EINVAL;
-        if (span.backing->file || span.backing->externally_shared || !(span.flags & PF_W))
+        if (span.backing->file || span.backing->externally_shared || (span.flags & PF_X))
             return -EOPNOTSUPP;
     }
     // CoWのページをゼロで上書きすると、捨てるためだけに親の枠から複製してしまう。
@@ -462,7 +519,9 @@ long advise_memory(Thread_state &thread, Registers const &r)
         if (first >= last)
             continue;
         auto const &backing = *span.backing;
-        if (backing.cow) {
+        // PROT_NONE の予約だけで実体がない区間には破棄するページがない。
+        if (!backing.size) continue;
+        if (backing.cow || !(span.flags & PF_W)) {
             size_t offset = backing.pool_offset + span.offset + (first - span.address);
             long result = backing.dataspace()->clear(offset, last - first);
             if (result < 0)
@@ -490,11 +549,69 @@ long sync_memory(Thread_state &thread, Registers const &r)
     return 0;
 }
 
+static long protect_range(Thread_state &thread, Registers const &r, size_t size, unsigned flags, bool parallel)
+{
+    auto &space = *thread.process->address_space;
+    if (!space.managed_range(r.rdi, size) || !space.mappings.covers(r.rdi, size))
+        return -ENOMEM;
+    auto &layout = space.mappings;
+    auto revision = layout.revision;
+    auto edit = layout.modify(r.rdi, size, [flags](auto &span) { span.flags = flags; });
+    bool changed = false;
+    for (size_t i = edit.first; i < edit.last; ++i)
+        changed |= layout.spans[i].flags != flags;
+    for (auto &span : edit.next) {
+        if (span.end() <= r.rdi || span.address >= r.rdi + size)
+            continue;
+        // 実行済みコードの再書換えはJIT用の同期が必要。黙って不完全な再走査をしない。
+        if ((flags & PF_W) && span.prepared)
+            return -EOPNOTSUPP;
+        if ((flags & PF_X) && (span.backing->shared_futex || (span.backing->read_only && !span.private_rom)))
+            return -EOPNOTSUPP;
+        if ((flags & PF_W) && span.backing->memfd) {
+            if (!memfd_writable(*span.backing))
+                return -EPERM;
+            // 後続の匿名区間を準備中に同じプロセスがsealを追加しないようにする。
+            parallel = false;
+        }
+        if ((flags & PF_W) && span.backing->read_only && !span.private_rom)
+            return -EACCES;
+        if (span.private_rom && (flags & PF_W)) {
+            long result = copy_private_mapping(space, span, parallel);
+            if (result < 0)
+                return linux_error(result);
+        }
+        if (flags && !span.backing->file && !span.backing->size) {
+            auto backing = std::make_shared<Memory_backing>();
+            long result = backing->create(span.size, space.memory, nullptr, 0, &space.memory_pool, nullptr, parallel);
+            if (result < 0)
+                return linux_error(result);
+            span.backing = std::move(backing);
+            span.offset = 0;
+        }
+        long result = prepare_executable(space, span, false, parallel && span.private_rom);
+        if (result < 0)
+            return linux_error(result);
+        if (span.private_rom && (flags & PF_X))
+            span.private_rom = false;
+        if (layout.revision != revision)
+            return -EAGAIN;
+    }
+    if (!changed)
+        return 0;
+    long result = change_mappings(space, r.rdi, size, std::move(edit));
+    if (result < 0)
+        return linux_error(result);
+    publish_file_faults(thread);
+    return 0;
+}
+
 long protect_memory(Thread_state &thread, Registers const &r)
 {
     if (thread.process->vfork_active)
         return -EOPNOTSUPP;
     auto &space = *thread.process->address_space;
+    Vm_timer timer(space.vm_profile.mprotect);
     size_t size;
     unsigned flags;
     if (r.rdi & (Page_size - 1))
@@ -505,38 +622,10 @@ long protect_memory(Thread_state &thread, Registers const &r)
         return -EINVAL;
     if (!protection(r.rdx, flags))
         return -EOPNOTSUPP;
-    if (!space.managed_range(r.rdi, size) || !space.mappings.covers(r.rdi, size))
-        return -ENOMEM;
-    auto next = space.mappings.protect(r.rdi, size, flags);
-    for (auto &span : next) {
-        if (span.end() <= r.rdi || span.address >= r.rdi + size)
-            continue;
-        // 実行済みコードの再書換えはJIT用の同期が必要。黙って不完全な再走査をしない。
-        if ((flags & PF_W) && span.prepared)
-            return -EOPNOTSUPP;
-        if ((flags & PF_X) && (span.backing->shared_futex || span.backing->read_only))
-            return -EOPNOTSUPP;
-        if ((flags & PF_W) && span.backing->memfd && !memfd_writable(*span.backing))
-            return -EPERM;
-        if ((flags & PF_W) && span.backing->read_only)
-            return -EACCES;
-        if (flags && !span.backing->file && !span.backing->size) {
-            auto backing = std::make_shared<Memory_backing>();
-            long result = backing->create(span.size, space.memory, nullptr, 0, &space.memory_pool);
-            if (result < 0)
-                return linux_error(result);
-            span.backing = std::move(backing);
-            span.offset = 0;
-        }
-        long result = prepare_executable(space, span, false);
-        if (result < 0)
-            return linux_error(result);
-    }
-    long result = change_mappings(space, r.rdi, size, std::move(next));
-    if (result < 0)
-        return linux_error(result);
-    publish_file_faults(thread);
-    return 0;
+    // 別スレッドが準備中に写像や継承属性を変えた場合、古い添字で公開しない。
+    // 再試行は状態ロック内で完結させ、変更が続いても進行を保証する。
+    long result = protect_range(thread, r, size, flags, space.execution_threads > 1);
+    return result == -EAGAIN ? protect_range(thread, r, size, flags, false) : result;
 }
 
 long unmap_memory(Thread_state &thread, Registers const &r)
@@ -544,6 +633,7 @@ long unmap_memory(Thread_state &thread, Registers const &r)
     if (thread.process->vfork_active)
         return -EOPNOTSUPP;
     auto &space = *thread.process->address_space;
+    Vm_timer timer(space.vm_profile.munmap);
     size_t size;
     if ((r.rdi & (Page_size - 1)) || !rounded_size(r.rsi, size) || r.rdi > UINT64_MAX - size)
         return -EINVAL;
@@ -557,12 +647,13 @@ long unmap_memory(Thread_state &thread, Registers const &r)
     // zpolineでは両方のcallが戻り番地を積むので、そのページだけexitまで保持する。
     uintptr_t page = thread.execution.guest_rsp & ~(Page_size - 1);
     Guest_mapping keep{};
-    if (!thread.exited && page >= r.rdi && page < r.rdi + size) {
+    if (!thread.exited() && page >= r.rdi && page < r.rdi + size) {
         if (!thread.retiring_stack.expired())
             return -EBUSY;
-        for (auto const &span : space.mappings.spans)
-            if (span.address <= page && page < span.end())
-                keep = span.slice(page, page + Page_size);
+        auto i = space.mappings.first_overlap(page);
+        auto const &spans = space.mappings.spans;
+        if (i < spans.size() && spans[i].address <= page)
+            keep = spans[i].slice(page, page + Page_size);
     }
     auto next = space.mappings.replace(r.rdi, size, keep.backing ? &keep : nullptr);
     long result = change_mappings(space, r.rdi, size, std::move(next));

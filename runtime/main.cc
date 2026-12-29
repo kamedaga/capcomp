@@ -8,6 +8,31 @@
 #include <cstdlib>
 #include <cstring>
 
+// libpthread は FS 設定前にも UTCB を使う。selector 0 の起動時は
+// 標準の GS:0 を使い、native FS を登録したスレッドだけ TLS を参照する。
+static thread_local l4_utcb_t *native_utcb;
+
+extern "C" void capcomp_bind_utcb(l4_utcb_t *utcb)
+{
+    native_utcb = utcb;
+}
+
+extern "C" [[gnu::noinline]] l4_utcb_t *l4_utcb_wrap() noexcept
+{
+    unsigned short fs;
+    asm volatile("mov %%fs,%0" : "=r"(fs));
+    if (fs && native_utcb)
+        return native_utcb;
+    return l4_utcb_direct();
+}
+
+static bool preserve_x87;
+
+extern "C" bool capcomp_preserves_x87_state()
+{
+    return preserve_x87;
+}
+
 namespace {
 using L4Re::Env;
 using L4Re::Rm;
@@ -122,6 +147,17 @@ struct Module {
             !std::memchr(strings + sym.st_name, 0, tags[DT_STRSZ] - sym.st_name))
             fail("invalid symbol name");
         return strings + sym.st_name;
+    }
+
+    bool preserves_x87() const
+    {
+        for (size_t i = 1; i < symbol_count; ++i) {
+            auto const &sym = symbols[i];
+            if (sym.st_shndx == SHN_ABS && sym.st_value == 1
+                && !std::strcmp(name(sym), "capcomp_preserves_x87"))
+                return true;
+        }
+        return false;
     }
 
     uintptr_t tls_address(size_t offset) const
@@ -250,6 +286,7 @@ int main(int argc, char **argv)
     Module modules[sizeof(Module_caps) / sizeof(*Module_caps)]{};
     size_t count = 0, tls_used = 0;
     auto env = Env::env();
+    preserve_x87 = true;
     for (auto name : Module_caps) {
         auto ds = env->get_cap<L4Re::Dataspace>(name);
         if (!ds.is_valid()) {
@@ -259,6 +296,7 @@ int main(int argc, char **argv)
         auto &mod = modules[count];
         mod.base = First_base + Limit * count;
         load(mod, ds, tls_used);
+        preserve_x87 = preserve_x87 && mod.preserves_x87();
         ++count;
     }
     // 全モジュールの再配置が終わるまでコンストラクタを呼ばない。

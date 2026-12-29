@@ -7,7 +7,6 @@
 #include <cerrno>
 
 namespace Capcomp {
-thread_local Thread_state *active_syscall = nullptr;
 namespace {
 std::vector<std::weak_ptr<Process_state>> local_processes;
 pthread_t controller;
@@ -39,7 +38,7 @@ constexpr uint64_t Resume_signals = signal_bit(Signal_continue) | signal_bit(Sig
 
 bool redirect_guest(Thread_state &thread)
 {
-    if (thread.in_syscall)
+    if (thread.phase != Thread_phase::Guest)
         return true;
     auto cap = __atomic_load_n(&thread.native_thread, __ATOMIC_ACQUIRE);
     if (!cap)
@@ -86,6 +85,8 @@ void notify_job_change(Process_state &parent, Child_task &child, Process_record 
     bool continued = record.continues != child.notified_continues;
     child.notified_stops = record.stops;
     child.notified_continues = record.continues;
+    if (stopped || continued || child.group != record.group)
+        parent.child_events.notify();
     child.group = record.group;
     if (!stopped && !continued)
         return;
@@ -100,7 +101,7 @@ void notify_job_change(Process_state &parent, Child_task &child, Process_record 
         parent.child_info.pid = child.pid;
         parent.child_info.status = stopped ? record.stop_signal : Signal_continue;
     }
-    runtime_notify();
+    notify_control_change();
 }
 
 void service_process(Process_state &process)
@@ -113,20 +114,22 @@ void service_process(Process_state &process)
     if (death != family.observed_death || terminal != family.observed_terminal) {
         family.observed_death = death;
         family.observed_terminal = terminal;
-        runtime_notify();
+        notify_control_change();
     }
     bool paused = process.stopped;
     for (auto thread : process.threads) {
+        if (process.sync_scheduling && !thread->exited() && !process.group_exiting)
+            process.sync_scheduling(*thread);
         if (process.stopped)
             paused &= redirect_guest(*thread);
         else if (signal_ready(*thread) || process.group_exiting)
             redirect_guest(*thread);
-        thread->refresh_getpid_cache();
+        thread->refresh_id_cache();
     }
-    {
+    if (paused) {
         Family_lock lock(*process.family);
         auto record = find_record(lock.get(), process.pid);
-        if (record && paused && record->state != Process_record::Stopped) {
+        if (record && record->state != Process_record::Stopped) {
             record->state = Process_record::Stopped;
             record->stop_signal = process.stop_signal;
             ++record->stops;
@@ -154,9 +157,9 @@ timespec control_poll_deadline()
 void *control_loop(void *)
 {
     for (;;) {
-        runtime_lock();
+        lock_state();
         if (stopping) {
-            runtime_unlock();
+            unlock_state();
             return nullptr;
         }
         poll_terminal();
@@ -166,8 +169,8 @@ void *control_loop(void *)
                 continue;
             service_process(*process);
         }
-        runtime_wait_until(control_poll_deadline());
-        runtime_unlock();
+        wait_state_change_until(control_poll_deadline());
+        unlock_state();
     }
 }
 
@@ -181,6 +184,12 @@ bool matches_signal_target(Process_record const &record, int32_t target, uint32_
         return record.pid != 1;
     return uint64_t(record.group) == uint64_t(-int64_t(target));
 }
+}
+
+void request_checkpoint(Thread_state &thread)
+{
+    // 計算だけのスレッドにも、非同期signalと同じレジスタ退避を経て安全点へ入らせる。
+    redirect_guest(thread);
 }
 
 Process_record *find_record(Family_control &state, uint32_t pid)
@@ -201,6 +210,7 @@ Process_record process_record(Process_state const &process, uint32_t pid)
     return record ? *record : Process_record{};
 }
 
+// forkとCLONE_VMの子は同じプロセス表で管理する。空き枠の確認と予約をFamily_lock下で行う。
 long add_process_record(Process_state &parent, uint32_t pid, uint32_t native_task)
 {
     Family_lock lock(*parent.family);
@@ -211,6 +221,9 @@ long add_process_record(Process_state &parent, uint32_t pid, uint32_t native_tas
         record = {};
         record.pid = pid;
         record.parent = parent.pid;
+        record.uid = parent.identity.uid;
+        record.gid = parent.identity.gid;
+        if (source) record.comm = source->comm;
         record.native_task = native_task;
         record.group = source ? source->group : 1;
         record.session = source ? source->session : 1;
@@ -267,10 +280,10 @@ void start_control()
 
 void finish_control()
 {
-    runtime_lock();
+    lock_state();
     stopping = true;
-    runtime_notify();
-    runtime_unlock();
+    notify_control_change();
+    unlock_state();
     if (started)
         pthread_join(controller, nullptr);
 }
@@ -292,6 +305,9 @@ long queue_signal(Family_control &state, int32_t target, unsigned signal, uint32
         }
         ++found;
     }
+    // 全宛先の pending を更新してから一度だけ公開する。kill(pid, 0) は照会のみ。
+    if (signal && found)
+        __atomic_add_fetch(&state.signal_generation, 1, __ATOMIC_RELEASE);
     return found ? 0 : -ESRCH;
 }
 
@@ -316,9 +332,11 @@ long send_signal(Thread_state &thread, Registers const &r)
                     Family_lock lock(*process->family);
                     return queue_signal(lock.get(), process->pid, signal, 0, 0);
                 }
-                if (signal)
+                if (signal) {
                     target->pending_signals |= signal_bit(signal);
-                runtime_notify();
+                    target->refresh_id_cache();
+                    notify_control_change();
+                }
                 return 0;
             }
         }
@@ -327,6 +345,9 @@ long send_signal(Thread_state &thread, Registers const &r)
     long error = ensure_family(*thread.process);
     if (error < 0)
         return error;
+    // family内のPID探索と配送は共有レコードだけで完結する。
+    // Family_lockを先に解放してから状態ロックを再取得する。
+    State_release unlock;
     Family_lock lock(*thread.process->family);
     auto own = find_record(lock.get(), thread.process->pid);
     // 名前解決の対象は受領した家族のDataspace内だけ。他Taskのcapを探索・要求する経路は作らない。
@@ -339,6 +360,7 @@ long process_group_call(Thread_state &thread, Registers const &r)
     long error = ensure_family(process);
     if (error < 0)
         return error;
+    State_release unlock;
     Family_lock lock(*process.family);
     auto &state = lock.get();
     auto own = find_record(state, process.pid);
@@ -393,9 +415,13 @@ void sync_control(Process_state &process)
 {
     if (!process.family)
         return;
-    uint64_t pending;
-    {
+    // 同じ family に属する各プロセスが個別に更新を確認する。
+    // 共有レコード本体の読み書きは従来どおり Family_lock 内に限る。
+    auto &state = process.family->control();
+    uint64_t pending = 0;
+    if (__atomic_load_n(&state.signal_generation, __ATOMIC_ACQUIRE) != process.observed_signal_generation) {
         Family_lock lock(*process.family);
+        process.observed_signal_generation = __atomic_load_n(&state.signal_generation, __ATOMIC_RELAXED);
         auto record = find_record(lock.get(), process.pid);
         if (!record)
             return;
@@ -407,6 +433,9 @@ void sync_control(Process_state &process)
                 ++record->continues;
         }
     }
+    // マスク解除で配達可能になった停止シグナルは、共有状態に変化がなくても処理する。
+    if (!pending && !(process.pending_signals & (Stop_signals | signal_bit(Signal_kill))))
+        return;
     if (pending & Resume_signals) {
         process.stopped = false;
         process.pending_signals &= ~Stop_signals;
@@ -437,40 +466,6 @@ void sync_control(Process_state &process)
     if (process.pending_signals & signal_bit(Signal_kill))
         process.stopped = false;
     if (pending)
-        runtime_notify();
-}
-
-void control_checkpoint(Thread_state &thread)
-{
-    // forkを待たせていたスレッドは、複製の開始までゲストに戻さない。
-    if (thread.process->fork_waiting) {
-        pthread_cond_broadcast(&runtime_changed);
-        while (thread.process->fork_waiting)
-            pthread_cond_wait(&runtime_changed, &runtime_mutex);
-    }
-    while (thread.process->stopped && !thread.process->group_exiting)
-        pthread_cond_wait(&runtime_changed, &runtime_mutex);
-}
-
-extern "C" long capcomp_l4_async(Registers *r, Thread_state *current)
-{
-    runtime_lock();
-    auto &thread = *current;
-    active_syscall = &thread;
-    thread.in_syscall = true;
-    thread.collect_cached_calls();
-    sync_control(*thread.process);
-    control_checkpoint(thread);
-    if (thread.process->group_exiting)
-        exit_thread(thread, thread.process->group_status, false);
-    else
-        deliver_signal(thread, *r);
-    thread.refresh_getpid_cache();
-    thread.in_syscall = false;
-    active_syscall = nullptr;
-    runtime_unlock();
-    if (thread.exited)
-        capcomp_finish(thread.exit_status);
-    return r->rax;
+        notify_control_change();
 }
 }

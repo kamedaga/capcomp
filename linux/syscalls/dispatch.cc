@@ -1,3 +1,4 @@
+#include <charconv>
 #include "../extension.h"
 #include "netlink.h"
 #include <l4/util/util.h>
@@ -19,8 +20,10 @@
 #include "ram_files.h"
 #include "terminal.h"
 #include <l4/sys/vcon.h>
+#include <l4/sys/kip.h>
 #include <l4/sys/scheduler>
 #include <l4/re/env>
+#include <l4/sys/thread>
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -40,19 +43,22 @@ long write_file(Thread_state &thread, Registers const &r)
         return description->object->ops->write(thread, r);
     auto kind = description->object->kind;
     if (kind == File_object::Kind::Timer_slack) {
-        // 現在のタイマーは通常値だけを扱う。異なる遅延の指定は拒否する。
-        if ((description->flags & O_ACCMODE) == O_RDONLY)
-            return -EACCES;
-        auto const &threads = thread.process->threads;
-        if (std::none_of(threads.begin(), threads.end(), [&](auto t) {
-                return !t->exited && t->tid == description->object->inode;
-            }))
-            return -ESRCH;
-        if (r.rdx != 5 && r.rdx != 6)
-            return -EINVAL;
-        if (!space.readable(r.rsi, r.rdx))
-            return -EFAULT;
-        return std::memcmp(reinterpret_cast<void const *>(r.rsi), "50000\n", r.rdx) ? -EOPNOTSUPP : long(r.rdx);
+        Process_guard guard;
+        if ((description->flags & O_ACCMODE) == O_RDONLY) return -EACCES;
+        char text[21];
+        if (!r.rdx || r.rdx > sizeof(text)) return -EINVAL;
+        if (!Guest_access(space).copy_in(text, r.rsi, r.rdx)) return -EFAULT;
+        auto end = text + r.rdx;
+        if (end[-1] == '\n') --end;
+        uint64_t slack;
+        auto result = std::from_chars(text, end, slack);
+        if (result.ec != std::errc{} || result.ptr != end) return -EINVAL;
+        for (auto t : thread.process->threads)
+            if (!t->exited() && t->tid == description->object->inode) {
+                t->timer_slack = slack ? slack : 50000;
+                return r.rdx;
+            }
+        return -ESRCH;
     }
     if (kind == File_object::Kind::Null)
         return (description->flags & O_ACCMODE) == O_RDONLY ? -EBADF : long(std::min<uint64_t>(r.rdx, 0x7ffff000));
@@ -121,10 +127,9 @@ static long write_vector(Thread_state &thread, Registers const &r)
         return -EINVAL;
     if (!r.rdx)
         return 0;
-    if (!space.readable(r.rsi, r.rdx * sizeof(Io_vector)))
-        return -EFAULT;
     std::array<Io_vector, 1024> vectors;
-    std::memcpy(vectors.data(), reinterpret_cast<void const *>(r.rsi), r.rdx * sizeof(Io_vector));
+    if (!Guest_access(space).copy_in(vectors.data(), r.rsi, r.rdx * sizeof(Io_vector)))
+        return -EFAULT;
     uint64_t total = 0;
     for (uint64_t i = 0; i < r.rdx; ++i) {
         auto const &vector = vectors[i];
@@ -186,13 +191,14 @@ static long current_directory(Thread_state &thread, Registers const &r)
     size_t bytes = path.size() + 1;
     if (!r.rsi) return -EINVAL;
     if (r.rsi < bytes) return -ERANGE;
-    if (!thread.process->address_space->writable(r.rdi, bytes)) return -EFAULT;
-    std::memcpy(reinterpret_cast<void *>(r.rdi), path.c_str(), bytes);
+    if (!Guest_access(*thread.process->address_space).copy_out(r.rdi, path.c_str(), bytes))
+        return -EFAULT;
     return bytes;
 }
 
-static long read_clock(Address_space &space, Registers const &r)
+static long read_clock(Thread_state &thread, Registers const &r)
 {
+    auto &space = *thread.process->address_space;
     // ScudoはMONOTONIC_COARSEの時刻0を解放済み（ゼロ化済み）の印に使う。
     // 粗い時計は通常の時計で代用し、サスペンドのない環境ではBOOTTIMEも単調時計に合わせる。
     constexpr unsigned Realtime_coarse = 5, Monotonic_coarse = 6, Boottime = 7;
@@ -201,60 +207,58 @@ static long read_clock(Address_space &space, Registers const &r)
         clock = CLOCK_REALTIME;
     if (clock == Monotonic_coarse || clock == Boottime)
         clock = CLOCK_MONOTONIC;
-    if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC)
+    constexpr unsigned Thread_cpu = 3;
+    if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC && clock != Thread_cpu)
         return -EINVAL;
-    if (!space.writable(r.rsi, 2 * sizeof(int64_t)))
-        return -EFAULT;
     timespec now;
-    if (clock_gettime(clock, &now))
+    if (clock != CLOCK_REALTIME) {
+        l4_kernel_clock_t us;
+        if (clock == Thread_cpu) {
+            L4::Cap<L4::Thread> target(__atomic_load_n(&thread.native_thread, __ATOMIC_ACQUIRE));
+            if (!target.is_valid() || l4_error(target->stats_time(&us)) < 0) return -EIO;
+        } else
+            us = l4_kip_clock(l4re_kip());
+        now.tv_sec = us / 1000000;
+        now.tv_nsec = us % 1000000 * 1000;
+    } else if (clock_gettime(CLOCK_REALTIME, &now)) {
         return -EIO;
-    int64_t values[] = {now.tv_sec, now.tv_nsec};
-    std::memcpy(reinterpret_cast<void *>(r.rsi), values, sizeof(values));
-    return 0;
+    }
+    static_assert(sizeof(now) == 16);
+    Guest_access access(space, Guest_access::Mode::Short_copy);
+    return access.store(r.rsi, now) ? 0 : -EFAULT;
 }
 
-static long read_timeval(Address_space &space, Registers const &r)
+static long read_timeval(Address_space const &space, Registers const &r)
 {
-    if ((r.rdi && !space.writable(r.rdi, 16)) || (r.rsi && !space.writable(r.rsi, 8)))
-        return -EFAULT;
     timespec now;
     if (clock_gettime(CLOCK_REALTIME, &now))
         return -EIO;
+    Guest_access access(space, Guest_access::Mode::Short_copy);
+    auto tv = r.rdi ? access.output(r.rdi, 16) : nullptr;
+    auto tz = r.rsi ? access.output(r.rsi, 8) : nullptr;
+    if ((r.rdi && !tv) || (r.rsi && !tz))
+        return -EFAULT;
     int64_t values[] = {now.tv_sec, now.tv_nsec / 1000};
     if (r.rdi)
-        std::memcpy(reinterpret_cast<void *>(r.rdi), values, sizeof(values));
+        std::memcpy(tv, values, sizeof(values));
     if (r.rsi) {
         // ゲストの時刻はUTCとして提供する。旧timezone ABIには夏時間を設定しない。
         int32_t timezone[2]{};
-        std::memcpy(reinterpret_cast<void *>(r.rsi), timezone, sizeof(timezone));
+        std::memcpy(tz, timezone, sizeof(timezone));
     }
     return 0;
 }
 
-static long read_random(Address_space &space, Registers const &r)
+static long read_random(Guest_access const &access, Registers const &r)
 {
     if (r.rdx & ~uint64_t(3))
         return -EINVAL;
-    if (r.rsi > LONG_MAX || (r.rsi && !space.writable(r.rdi, r.rsi)))
+    if (r.rsi > LONG_MAX)
         return -EFAULT;
     if (!r.rsi)
         return 0;
-    return hardware_random(reinterpret_cast<void *>(r.rdi), r.rsi);
-}
-
-long cpu_mask(l4_umword_t &mask)
-{
-    auto scheduler = L4Re::Env::env()->scheduler();
-    if (!scheduler.is_valid())
-        return -EACCES;
-    auto cpus = l4_sched_cpu_set(0, 0);
-    l4_umword_t limit = 0;
-    if (l4_error(scheduler->info(&limit, &cpus)) < 0)
-        return -EIO;
-    if (limit > sizeof(mask) * 8)
-        return -EOPNOTSUPP;
-    mask = cpus.map;
-    return 0;
+    auto dest = access.output(r.rdi, r.rsi);
+    return dest ? hardware_random(dest, r.rsi) : -EFAULT;
 }
 
 static long memory_barrier(Address_space &space, Registers const &r)
@@ -291,7 +295,7 @@ static long scheduler_call(Thread_state &thread, Registers const &r)
     if (id) {
         auto &threads = thread.process->threads;
         auto it = std::find_if(threads.begin(), threads.end(),
-                               [id](auto t) { return !t->exited && t->tid == uint32_t(id); });
+                               [id](auto t) { return !t->exited() && t->tid == uint32_t(id); });
         if (it == threads.end())
             return id < 0 ? -EINVAL : -ESRCH;
         target = *it;
@@ -306,25 +310,25 @@ static long scheduler_call(Thread_state &thread, Registers const &r)
         return 0;
     }
     if (r.rax == 140)
-        return 20 - target->nice;
+        return 20 - std::min(target->nice, target->inherited_nice);
     auto &space = *thread.process->address_space;
-    if (r.rax == 144) {
-        // リアルタイム優先度は付与されていない。通常ポリシーへの復帰だけ受け付ける。
-        if (!space.readable(r.rdx, sizeof(int32_t))) return -EFAULT;
+    auto &sched = target->scheduling_policy;
+    if (r.rax == 145) return sched.policy;
+    if (r.rax == 143)
+        return Guest_access(space).copy_out(r.rsi, &sched.priority, sizeof(int32_t)) ? 0 : -EFAULT;
+    if (r.rax == 142 || r.rax == 144) {
+        int policy = r.rax == 142 ? sched.policy : int(r.rsi);
         int32_t value;
-        std::memcpy(&value, reinterpret_cast<void *>(r.rdx), sizeof(value));
-        int policy = int(r.rsi) & ~0x40000000;
-        if (policy == 1 || policy == 2)
-            return value >= 1 && value <= 99 ? -EPERM : -EINVAL;
-        return !policy && !value ? 0 : -EINVAL;
-    }
-    if (r.rax == 145)
-        return 0; // SCHED_OTHER
-    if (r.rax == 143) {
-        if (!space.writable(r.rsi, sizeof(int32_t)))
+        if (!Guest_access(space).copy_in(&value, r.rax == 142 ? r.rsi : r.rdx, sizeof(value)))
             return -EFAULT;
-        int32_t priority = 0;
-        std::memcpy(reinterpret_cast<void *>(r.rsi), &priority, sizeof(priority));
+        int base = policy & ~Scheduling_policy::Reset_on_fork;
+        if (base != 0 && base != 1 && base != 2) return -EINVAL;
+        if (base ? value < 1 || value > 99 : value != 0) return -EINVAL;
+        if (!thread.process->allow_realtime &&
+            ((base && (policy != sched.policy || value > sched.priority)) ||
+             ((sched.policy & ~policy) & Scheduling_policy::Reset_on_fork)))
+            return -EPERM;
+        sched = {policy, value};
         return 0;
     }
     l4_umword_t mask;
@@ -341,17 +345,66 @@ static long scheduler_call(Thread_state &thread, Registers const &r)
 
 static Syscall overrides[512];
 
+bool try_read_time(Thread_state &thread, Registers &r)
+{
+    // filterは当該スレッドだけが設定し、設定後の命令列は不変。
+    // 禁止された呼出しの処理は通常のdispatch_syscallに一元化する。
+    if ((r.rax != 228 && r.rax != 96) || overrides[r.rax]
+        || !__atomic_load_n(&thread.time_entry_enabled, __ATOMIC_ACQUIRE)
+        || thread.execution.page_fault || (thread.filter && !permits(*thread.filter, r)))
+        return false;
+    auto &space = *thread.process->address_space;
+    ++thread.counters.calls;
+    r.rax = r.rax == 228 ? read_clock(thread, r) : read_timeval(space, r);
+    return true;
+}
+
 void register_syscall(unsigned number, Syscall handler)
 {
     if (number >= std::size(overrides) || !handler || overrides[number])
         fail("Invalid or duplicate syscall override", number);
     overrides[number] = handler;
+    if (number == 39) override_getpid = true;
+    if (number == 186) override_gettid = true;
 }
 
-static long dispatch_locked(Registers &r, Thread_state &thread)
+// 共有状態に応じて取得するロックを選ぶ。未分類の拡張、資格情報の変更、
+// FDを伴うシグナル処理、写像変更とプロセスの生成・破棄は両方で直列化する。
+State_domain syscall_domain(Registers const &r)
 {
-    ++thread.process->counters.calls;
-    if (thread.filter && !permits(*thread.filter, r.rax)) {
+    switch (r.rax) {
+    case 24: case 35: case 230: // yield, sleep
+    case 27: case 63: case 96: case 228: case 318: // mincore, uname, clocks, random
+    case 39: case 110: case 186: case 218: // pid, tid
+    case 102: case 104: case 107: case 108: case 115: case 118: case 120: // ID参照
+    case 146: case 147: case 158:
+        return State_domain::Process;
+    case 202: // 共有futexはファイルのbackingを参照する。
+        return r.rsi & 128 ? State_domain::Process : State_domain::Both;
+    case 0: case 1: case 19: case 20: // read, write, readv, writev
+    case 43: case 44: case 45: case 46: case 47: case 48: case 49: case 50:
+    case 51: case 52: case 54: case 55: case 288: // socket I/O
+    case 232: case 7: // epoll_wait, poll（mask変更は両方で行う）
+    case 2: case 257: case 3: // open, openat, close
+    case 4: case 5: case 6: case 262: case 332: case 137: case 138: // stat
+    case 16: // ioctl（端末の操作はProcessも使う）
+    case 8: case 17: case 21: case 269: // seek, pread, access
+    case 32: case 33: case 292: case 72: // dup, fcntl
+    case 79: case 80: case 89: case 267: case 217: // directories, links
+    case 213: case 291: case 233: // epoll_create, epoll_ctl
+    case 284: case 290: case 319: // eventfd, memfd_create
+    case 321: // BPF
+        return State_domain::Files;
+    default:
+        return State_domain::Both;
+    }
+}
+
+long dispatch_syscall(Registers &r, Thread_state &thread)
+{
+    ++thread.counters.calls;
+    if (thread.filter && !permits(*thread.filter, r)) {
+        lock_both_domains();
         std::printf("[linux-comp] Seccomp denied syscall %lu\n", r.rax);
         thread.process->termination_signal = 31; // SIGSYS
         exit_thread(thread, 128 + 31, true);
@@ -365,7 +418,7 @@ static long dispatch_locked(Registers &r, Thread_state &thread)
 long linux_syscall(Thread_state &thread, Registers &r)
 {
     auto &space = *thread.process->address_space;
-    auto &counters = thread.process->counters;
+    auto &counters = thread.counters;
     if (r.rax <= 1 || r.rax == 19 || r.rax == 20 || (r.rax >= 42 && r.rax <= 55 && r.rax != 53) || r.rax == 288) {
         auto file = thread.files->get(r.rdi);
         if (file && file->object->netlink) return netlink_io(thread, r, file->object->netlink);
@@ -383,7 +436,7 @@ long linux_syscall(Thread_state &thread, Registers &r)
         return 0;
     }
     case 27: // mincore
-        return memory_residency(thread, r);
+        return with_guest_memory(space, [&](auto &access) { return memory_residency(space, access, r); });
     case 28: // madvise
         return advise_memory(thread, r);
     case 149: // mlock
@@ -408,9 +461,14 @@ long linux_syscall(Thread_state &thread, Registers &r)
         }
         if (r.rax == 160) return -EINVAL;
         // pthread_getattr_npは主スレッドのスタック下限をこの値とmapsから求める。
-        if (r.rdi != 3 && r.rdi != 7)
-            return -EINVAL;
-        uint64_t limit = r.rdi == 3 ? space.info.stack_limit : thread.files->limit;
+        uint64_t limit;
+        switch (r.rdi) {
+        case 2: limit = UINT64_MAX; break; // RLIMIT_DATA に独立した上限はない
+        case 6: limit = UINT64_MAX; break; // RLIMIT_NPROC の UID 別制限は設けていない
+        case 3: limit = space.info.stack_limit; break;
+        case 7: limit = thread.files->limit; break;
+        default: return -EINVAL;
+        }
         uint64_t limits[] = {limit, limit};
         if (!space.writable(r.rsi, sizeof(limits)))
             return -EFAULT;
@@ -463,9 +521,9 @@ long linux_syscall(Thread_state &thread, Registers &r)
             long result = lock_temporary(*file, r.rsi);
             if (result != -EAGAIN || (r.rsi & 4)) return result;
             if (signal_ready(thread) || thread.process->group_exiting) return -EINTR;
-            runtime_unlock();
+            unlock_state();
             l4_sleep(1);
-            runtime_lock();
+            lock_state();
         }
     }
     case 32: // dup
@@ -527,12 +585,12 @@ long linux_syscall(Thread_state &thread, Registers &r)
         ++counters.futexes;
         return futex_call(thread, r);
     case 24: // sched_yield
-        runtime_unlock();
+        unlock_state();
         sched_yield();
-        runtime_lock();
+        lock_state();
         return 0;
     case 228: // clock_gettime
-        return read_clock(space, r);
+        return read_clock(thread, r);
     case 96: // gettimeofday
         return read_timeval(space, r);
     case 217: // getdents64
@@ -578,7 +636,7 @@ long linux_syscall(Thread_state &thread, Registers &r)
         return transfer_memfd(thread, *file, &vector, 1, r.rdx, true, &position);
     }
     case 318: // getrandom
-        return read_random(space, r);
+        return with_guest_memory(space, [&](auto &access) { return read_random(access, r); });
     case 323: // userfaultfd
         // ゲストへのページフォールト委譲は提供しない。ARTは通常のGCへ切り替える。
         return -EOPNOTSUPP;
@@ -593,6 +651,7 @@ long linux_syscall(Thread_state &thread, Registers &r)
         }
     case 140: // getpriority(PRIO_PROCESS)
     case 141: // setpriority(PRIO_PROCESS)
+    case 142: // sched_setparam
     case 144: // sched_setscheduler
     case 143: // sched_getparam
     case 145: // sched_getscheduler
@@ -663,6 +722,7 @@ long linux_syscall(Thread_state &thread, Registers &r)
             return file->object->evdev->ioctl(thread, args);
         if (file && file->object->drm)
             return drm_ioctl(thread, args);
+        Process_guard guard;
         return terminal_ioctl(thread, args);
     }
     case 17: // pread64
@@ -731,59 +791,19 @@ long linux_syscall(Thread_state &thread, Registers &r)
         return 0;
     default:
         // Linux番号をそのままFiascoへ渡すと、全く別のカーネル操作になる。
-        // 配布済みバイナリの失敗原因を特定できるよう、未対応番号を診断へ残す。
-        std::printf("[linux-comp] Unsupported Linux syscall: number=%llu\n",
-                    static_cast<unsigned long long>(r.rax));
+        // 配布済みバイナリの失敗原因を特定できるよう、未対応番号の初回だけを診断へ残す。
+        if (r.rax < 512) {
+            static unsigned char logged[512 / 8]{};
+            unsigned char mask = static_cast<unsigned char>(1U << (r.rax & 7));
+            if (!(__atomic_fetch_or(&logged[r.rax >> 3], mask, __ATOMIC_RELAXED) & mask))
+                std::printf("[linux-comp] Unsupported Linux syscall: number=%llu\n",
+                            static_cast<unsigned long long>(r.rax));
+        } else {
+            std::printf("[linux-comp] Unsupported Linux syscall: number=%llu\n",
+                        static_cast<unsigned long long>(r.rax));
+        }
         return -ENOSYS;
     }
 }
 
-static void restart_interrupted_call(Thread_state &thread, Registers &r, uint64_t number)
-{
-    // 未転送のI/Oとwaitはhandler復帰後に同じcallqを再実行する。timeout付きfutexとは分ける。
-    unsigned signal = ready_signal(thread);
-    if (int64_t(r.rax) == -EINTR
-        && (number == 0 || number == 1 || number == 19 || number == 20 || number == 61 || number == 247)
-        && signal_ready(thread) && (thread.process->signal_actions->entries[signal].flags & 0x10000000)) {
-        r.rax = number;
-        *reinterpret_cast<uint64_t *>(thread.execution.guest_rsp) -= 2;
-    }
-}
-
-extern "C" long capcomp_l4_dispatch(Registers *r, Thread_state *current)
-{
-    runtime_lock();
-    auto &thread = *current;
-    active_syscall = &thread;
-    thread.in_syscall = true;
-    thread.collect_cached_calls();
-    sync_control(*thread.process);
-    control_checkpoint(thread);
-    if (thread.process->group_exiting)
-        exit_thread(thread, thread.process->group_status, false);
-    if (!thread.exited) {
-        uint64_t number = r->rax;
-        r->rax = dispatch_locked(*r, thread);
-        sync_control(*thread.process);
-        control_checkpoint(thread);
-        if (thread.process->group_exiting && !thread.exited)
-            exit_thread(thread, thread.process->group_status, false);
-        if (!thread.exited) {
-            restart_interrupted_call(thread, *r, number);
-            deliver_signal(thread, *r);
-        }
-    }
-    // signal mask変更やrt_sigreturn後も、保留・終了状態を確認してから再び高速経路を許可する。
-    thread.refresh_getpid_cache();
-    long result = r->rax;
-    thread.in_syscall = false;
-    active_syscall = nullptr;
-    runtime_unlock();
-    if (thread.next_image)
-        capcomp_finish(0);
-    // 非局所復帰でmutexの解放やC++の後始末を飛ばさないよう、入口への復帰は最後に行う。
-    if (thread.exited)
-        capcomp_finish(thread.exit_status);
-    return result;
-}
 }

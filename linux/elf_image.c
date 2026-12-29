@@ -178,3 +178,44 @@ const char *capcomp_elf_validate(const void *bytes, size_t size,
         return "Static TLS template is not included in a loadable segment";
     return NULL;
 }
+
+/* 共有ライブラリの最初の PT_LOAD が RX の場合、再配置表や .rodata も
+ * 同じ mmap に含まれる。後続のファイル領域にあるセクション表を参照する。
+ * 呼び出し元は不変のファイルでのみ使う。情報が不完全なら全域を走査する。 */
+size_t capcomp_elf_code_start(const void *bytes, size_t size, size_t mapped)
+{
+    const unsigned char *data = bytes;
+    Elf64_Ehdr h;
+    if (size < sizeof h || mapped < sizeof h || memcmp(data, ELFMAG, SELFMAG))
+        return 0;
+    memcpy(&h, data, sizeof h);
+    if (h.e_ident[EI_CLASS] != ELFCLASS64 || h.e_ident[EI_DATA] != ELFDATA2LSB
+        || h.e_machine != EM_X86_64 || h.e_type != ET_DYN
+        || h.e_phentsize != sizeof(Elf64_Phdr) || h.e_phnum > Max_program_headers
+        || !in_file(h.e_phoff, h.e_phnum * sizeof(Elf64_Phdr), size)
+        || h.e_shentsize != sizeof(Elf64_Shdr) || !h.e_shnum
+        || !in_file(h.e_shoff, h.e_shnum * sizeof(Elf64_Shdr), size))
+        return 0;
+    Elf64_Phdr load;
+    for (unsigned i = 0; i < h.e_phnum; ++i) {
+        memcpy(&load, data + h.e_phoff + i * sizeof load, sizeof load);
+        if (load.p_type != PT_LOAD) continue;
+        if (load.p_offset || load.p_flags != (PF_R | PF_X) || !load.p_filesz
+            || load.p_filesz > size || load.p_filesz > mapped
+            || mapped - load.p_filesz >= Elf_page_size)
+            return 0;
+        size_t start = mapped;
+        for (unsigned j = 0; j < h.e_shnum; ++j) {
+            Elf64_Shdr s;
+            memcpy(&s, data + h.e_shoff + j * sizeof s, sizeof s);
+            if (!(s.sh_flags & SHF_EXECINSTR) || !s.sh_size) continue;
+            if (!(s.sh_flags & SHF_ALLOC) || s.sh_type != SHT_PROGBITS
+                || s.sh_addr - load.p_vaddr != s.sh_offset
+                || !in_file(s.sh_offset, s.sh_size, load.p_filesz))
+                return 0;
+            if (s.sh_offset < start) start = s.sh_offset;
+        }
+        return start == mapped ? 0 : start;
+    }
+    return 0;
+}

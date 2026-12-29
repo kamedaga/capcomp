@@ -49,6 +49,19 @@ struct Process_family {
     Local_dataspace ids;
     uint32_t observed_terminal = 0, observed_death = 0;
     L4::Cap<L4Re::Mem_alloc> memory;
+    // The allocator never reuses IDs. The first bitmap tracks guest exit,
+    // independently of native Task teardown on the second page.
+    bool active_id(uint32_t id)
+    {
+        auto words = reinterpret_cast<uint32_t *>(ids.data);
+        return id >= control().processes[0].pid && id < __atomic_load_n(words, __ATOMIC_ACQUIRE)
+            && !(__atomic_load_n(words + 1 + id / 32, __ATOMIC_ACQUIRE) & (1u << (id % 32)));
+    }
+    void retire_id(uint32_t id)
+    {
+        auto bits = reinterpret_cast<uint32_t *>(ids.data) + 1;
+        __atomic_fetch_or(bits + id / 32, 1u << (id % 32), __ATOMIC_RELEASE);
+    }
     bool task_dead(uint32_t pid) const;
     void mark_task_dead(uint32_t pid);
     Family_control &control() { return *reinterpret_cast<Family_control *>(ids.data + 2 * Page_size); }
@@ -91,11 +104,14 @@ struct Native_task {
         std::shared_ptr<Shared_offset> offset;
     };
     std::vector<Inherited_file> inherited_files;
-    long create(L4::Cap<L4Re::Mem_alloc> memory, Task_setup &setup);
+    long create(L4::Cap<L4Re::Mem_alloc> memory, L4::Cap<L4::Thread> receiver, Task_setup &setup);
     long map_cap(L4::Cap<void> source, l4_cap_idx_t destination, L4_cap_fpage_rights rights);
     long add_cap(L4::Cap<void> source, L4_cap_fpage_rights rights, l4_cap_idx_t *destination);
     long add_named(char const *name, L4::Cap<void> source, L4_cap_fpage_rights rights);
-    long start(L4::Cap<L4Re::Mem_alloc> memory);
+    long prepare_start(L4::Cap<L4Re::Mem_alloc> memory);
+    long start();
+private:
+    uintptr_t entry = 0, initial_sp = 0;
 };
 
 // wait が回収する Linux の子プロセス記録。共有 VM の子と養子は native を所有しない。

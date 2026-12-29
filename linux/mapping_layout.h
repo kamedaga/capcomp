@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <iterator>
 #include <vector>
 #include <string>
 
@@ -34,6 +35,8 @@ struct Mapping_span {
     size_t file_base = 0;
     bool dont_fork = false;
     bool locked = false;
+    // MAP_PRIVATE の不変ROMファイル写像。書込み/実行へ変更するときにだけ複製する。
+    bool private_rom = false;
 
     uintptr_t end() const { return address + size; }
     size_t mapped_size() const
@@ -51,19 +54,19 @@ struct Mapping_span {
     }
 };
 
-// OSに依存しない区間操作。新しい表を先に作り、native写像の成功後にだけ現在の表へ交換する。
+// OSに依存しない区間操作。変更する区間だけを準備し、native写像の成功後に公開する。
 template<typename Backing>
 struct Mapping_layout {
     using Span = Mapping_span<Backing>;
     // 範囲走査は開始番地順の表を前提とする。replace/protectもこの順序を維持する。
     std::vector<Span> spans;
+    // ロック外で準備した編集が、今も同じ区間表を指すか検査する。
+    uint64_t revision = 0;
 
-    // 公開後に旧表の参照を全て外す。次の更新まで残すのは格納領域だけ。
-    void commit(std::vector<Span> &next)
+    size_t first_overlap(uintptr_t address) const
     {
-        spans.swap(next);
-        next.clear();
-        _scratch.swap(next);
+        return std::partition_point(spans.begin(), spans.end(),
+            [address](Span const &span) { return span.end() <= address; }) - spans.begin();
     }
 
     bool covers(uintptr_t first, size_t size, unsigned flags = 0, bool physical = false) const
@@ -72,9 +75,8 @@ struct Mapping_layout {
             return false;
         uintptr_t last = first + size;
         uintptr_t cursor = first;
-        for (auto const &span : spans) {
-            if (span.end() <= cursor)
-                continue;
+        for (size_t i = first_overlap(cursor); i < spans.size(); ++i) {
+            auto const &span = spans[i];
             if (span.address > cursor || (span.flags & flags) != flags)
                 return false;
             uintptr_t end = physical ? span.address + span.mapped_size() : span.end();
@@ -99,9 +101,8 @@ struct Mapping_layout {
             return start <= limit && padding <= limit - start ? start + padding : limit;
         };
         first = align(first);
-        for (auto const &span : spans) {
-            if (span.end() <= first)
-                continue;
+        for (size_t i = first_overlap(first); i < spans.size(); ++i) {
+            auto const &span = spans[i];
             if (span.address >= first && size <= span.address - first)
                 break;
             first = align(span.end());
@@ -109,90 +110,100 @@ struct Mapping_layout {
         return first <= limit && size <= limit - first ? first : 0;
     }
 
-    std::vector<Span> replace(uintptr_t first, size_t size, Span const *replacement = nullptr)
-    {
-        uintptr_t last = first + size;
-        auto result = next_table();
-        for (auto const &span : spans) {
-            if (span.end() <= first || span.address >= last)
-                result.push_back(span);
-            else {
-                if (span.address < first)
-                    result.push_back(span.slice(span.address, first));
-                if (span.end() > last)
-                    result.push_back(span.slice(last, span.end()));
-            }
-        }
-        // 残った区間は既に番地順なので、表全体のソートは不要。
-        if (replacement) {
-            auto pos = std::lower_bound(result.begin(), result.end(), replacement->address,
-                [](Span const &span, uintptr_t address) { return span.address < address; });
-            result.insert(pos, *replacement);
-        }
-        return result;
-    }
+    // [first,last) は旧表の添字。境界をまたぐ区間の端も next に含める。
+    struct Edit {
+        size_t first, last;
+        std::vector<Span> next;
+    };
 
-    std::vector<Span> protect(uintptr_t first, size_t size, unsigned flags)
+    Edit replace(uintptr_t first, size_t size, Span const *replacement = nullptr) const
     {
-        return modify(first, size, [flags](Span &span) { span.flags = flags; });
+        return edit(first, size, [replacement](Edit &e, uintptr_t, uintptr_t) {
+            if (replacement)
+                e.next.push_back(*replacement);
+        });
     }
 
     template<class Update>
-    std::vector<Span> modify(uintptr_t first, size_t size, Update update)
+    Edit modify(uintptr_t first, size_t size, Update update) const
     {
-        uintptr_t last = first + size;
-        auto result = next_table();
-        for (auto const &span : spans) {
-            if (span.end() <= first || span.address >= last) {
-                result.push_back(span);
-                continue;
+        return edit(first, size, [&](Edit &e, uintptr_t start, uintptr_t end) {
+            for (size_t i = e.first; i < e.last; ++i) {
+                auto const &span = spans[i];
+                auto part = span.slice(std::max(start, span.address), std::min(end, span.end()));
+                update(part);
+                e.next.push_back(std::move(part));
             }
-            if (span.address < first)
-                result.push_back(span.slice(span.address, first));
-            auto middle = span.slice(std::max(first, span.address), std::min(last, span.end()));
-            update(middle);
-            result.push_back(std::move(middle));
-            if (span.end() > last)
-                result.push_back(span.slice(last, span.end()));
-        }
-        return result;
+        });
     }
 
-    static void coalesce(std::vector<Span> &spans)
+    // 実体や属性を確定してから隣接区間と結合し、native側の変更前に格納領域を確保する。
+    bool prepare(Edit &e)
     {
-        // 保護変更の反復だけで表が増え続けないよう、実体とoffsetが連続する区間だけを結合する。
-        size_t count = 0;
-        for (size_t i = 0; i < spans.size(); ++i) {
-            auto &span = spans[i];
-            if (count && spans[count - 1].end() == span.address
-                && spans[count - 1].backing == span.backing && spans[count - 1].flags == span.flags
-                && spans[count - 1].file_base == span.file_base && spans[count - 1].label == span.label
-                && spans[count - 1].dont_fork == span.dont_fork
-                && spans[count - 1].locked == span.locked
-                && spans[count - 1].prepared == span.prepared
-                && spans[count - 1].offset + spans[count - 1].size == span.offset)
-                spans[count - 1].size += span.size;
+        auto &next = e.next;
+        size_t n = 0;
+        for (size_t i = 0; i < next.size(); ++i) {
+            if (n && adjacent(next[n - 1], next[i]))
+                next[n - 1].size += next[i].size;
             else {
-                if (count != i)
-                    spans[count] = std::move(span);
-                ++count;
+                if (n != i)
+                    next[n] = std::move(next[i]);
+                ++n;
             }
         }
-        spans.resize(count);
+        next.resize(n);
+        if (n && e.first && adjacent(spans[e.first - 1], next.front())) {
+            auto const &left = spans[--e.first];
+            next.front().address = left.address;
+            next.front().offset = left.offset;
+            next.front().size += left.size;
+        }
+        if (n && e.last < spans.size() && adjacent(next.back(), spans[e.last]))
+            next.back().size += spans[e.last++].size;
+        size_t needed = spans.size() - (e.last - e.first) + n;
+        if (needed > Max_mappings)
+            return false;
+        if (needed > spans.capacity())
+            spans.reserve(std::min(Max_mappings, std::max(needed, spans.capacity() * 2)));
+        return true;
+    }
+
+    void commit(Edit &e)
+    {
+        ++revision;
+        size_t common = std::min(e.last - e.first, e.next.size());
+        auto pos = spans.begin() + e.first;
+        std::move(e.next.begin(), e.next.begin() + common, pos);
+        if (common < e.next.size())
+            spans.insert(pos + common, std::make_move_iterator(e.next.begin() + common),
+                         std::make_move_iterator(e.next.end()));
+        else if (e.first + common < e.last)
+            spans.erase(pos + common, spans.begin() + e.last);
     }
 
 private:
-    std::vector<Span> _scratch;
-
-    std::vector<Span> next_table()
+    static bool adjacent(Span const &a, Span const &b)
     {
-        // 更新のたびに大きな表を確保・解放すると、ネイティブ側の写像変更が繰り返される。
-        // 区間の分割で最大2件増える。余裕を持たせて拡張の回数を抑える。
-        std::vector<Span> result;
-        result.swap(_scratch);
-        if (result.capacity() < spans.size() + 2)
-            result.reserve(std::min(Max_mappings + 2, 2 * spans.size() + 2));
-        return result;
+        return a.end() == b.address && a.backing == b.backing && a.flags == b.flags
+            && a.file_base == b.file_base && a.label == b.label && a.dont_fork == b.dont_fork
+            && a.locked == b.locked && a.prepared == b.prepared && a.private_rom == b.private_rom
+            && a.offset + a.size == b.offset;
+    }
+
+    template<class Fill>
+    Edit edit(uintptr_t first, size_t size, Fill fill) const
+    {
+        uintptr_t end = first + size;
+        size_t start = first_overlap(first);
+        Edit e{start, start, {}};
+        while (e.last < spans.size() && spans[e.last].address < end)
+            ++e.last;
+        if (start < e.last && spans[start].address < first)
+            e.next.push_back(spans[start].slice(spans[start].address, first));
+        fill(e, first, end);
+        if (start < e.last && spans[e.last - 1].end() > end)
+            e.next.push_back(spans[e.last - 1].slice(end, spans[e.last - 1].end()));
+        return e;
     }
 };
 }

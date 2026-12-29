@@ -25,6 +25,9 @@ struct capcomp_elf_image {
     char interpreter[CAPCOMP_MAX_INTERPRETER];
 };
 
+/* 先頭の RX セグメントで命令より前に置かれたデータの長さ。判別できなければ 0。 */
+size_t capcomp_elf_code_start(const void *bytes, size_t size, size_t mapped);
+
 /* 検査をホストでも実行できるよう、L4Reへの依存とメモリへの配置を分離する。 */
 const char *capcomp_elf_validate(const void *bytes, size_t size,
                              struct capcomp_elf_image *image);

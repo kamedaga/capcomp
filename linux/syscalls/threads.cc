@@ -25,8 +25,6 @@ constexpr uint64_t Child_tid = 0x1000000;
 constexpr uint64_t Exit_signal_mask = 255;
 constexpr uint64_t Signal_child = 17;
 constexpr size_t Max_workers = 256;
-constexpr size_t Max_children = 32;
-constexpr size_t Fx_state_size = 512;
 struct Worker {
     pthread_t native;
     std::unique_ptr<Thread_state> thread;
@@ -38,6 +36,8 @@ extern "C" void capcomp_abort();
 
 void try_stop_guest(Thread_state &thread)
 {
+    if (thread.phase != Thread_phase::Guest)
+        return;
     auto cap = __atomic_load_n(&thread.native_thread, __ATOMIC_ACQUIRE);
     if (!cap)
         return;
@@ -76,7 +76,7 @@ void stop_group(Thread_state &caller, int status)
     process.group_status = status;
     // native入口の途中は強制破棄しないため、次のgetpidが終了用の通常入口へ進むようにする。
     for (auto thread : process.threads)
-        thread->refresh_getpid_cache();
+        thread->refresh_id_cache();
     for (;;) {
         bool remaining = false;
         for (auto thread : process.threads) {
@@ -87,7 +87,7 @@ void stop_group(Thread_state &caller, int status)
         }
         if (!remaining)
             return;
-        runtime_notify();
+        notify_control_change();
         // 同じmutexが必要な後始末へ実行権を渡す。yieldだけでは低優先度Threadを飢餓にし得る。
         // native復帰途中を観測した場合も再試行できるよう、通知待ちは短いtimeout付きにする。
         timespec deadline;
@@ -97,7 +97,7 @@ void stop_group(Thread_state &caller, int status)
             ++deadline.tv_sec;
             deadline.tv_nsec -= 1000000000;
         }
-        runtime_wait_until(deadline);
+        wait_state_change_until(deadline);
     }
 }
 
@@ -105,20 +105,22 @@ void *run_guest(void *argument)
 {
     auto &worker = *static_cast<Worker *>(argument);
     auto &thread = *worker.thread;
-    runtime_lock();
+    lock_state();
     bool skip = thread.process->group_exiting;
     if (skip)
         exit_thread(thread, thread.process->group_status, false);
-    runtime_unlock();
+    unlock_state();
     if (!skip) {
         bind_execution(thread.execution);
         capcomp_resume(&thread.execution);
-        unbind_execution();
+        unbind_execution(thread.execution);
+        if (thread.next_image)
+            run_exec_images(thread);
     }
-    runtime_lock();
+    lock_state();
     worker.completed = true;
-    runtime_notify();
-    runtime_unlock();
+    notify_control_change();
+    unlock_state();
     return nullptr;
 }
 
@@ -131,10 +133,10 @@ void collect_workers()
         }
         auto worker = std::move(workers[i]);
         workers.erase(workers.begin() + i);
-        // nativeの終了処理にもCPUが必要。runtime mutexを持ったままjoinしない。
-        runtime_unlock();
+        // nativeの終了処理にもCPUが必要。状態ロックを持ったままjoinしない。
+        unlock_state();
         pthread_join(worker->native, nullptr);
-        runtime_lock();
+        lock_state();
     }
 }
 
@@ -152,7 +154,7 @@ void prepare_child_execution(Thread_state &thread, Thread_state const &parent,
     std::memcpy(reinterpret_cast<void *>(execution.guest_rsp), &child.rcx, 8);
     auto frame = execution.stack + sizeof(execution.stack) - sizeof(Registers);
     std::memcpy(frame, &child, sizeof(child));
-    std::memcpy(frame - Fx_state_size, reinterpret_cast<unsigned char const *>(&r) - Fx_state_size, Fx_state_size);
+    copy_guest_fx(frame - Fx_state_size, parent.execution, r);
 }
 
 }
@@ -170,6 +172,11 @@ long clone_shared(Thread_state &parent, Registers const &r)
         return -EOPNOTSUPP;
     if ((flags & Thread) && (flags & Exit_signal_mask))
         return -EINVAL;
+    // join中には状態ロックを解放するので、guestから渡されたアドレスの検査より先に回収する。
+    collect_workers();
+    control_checkpoint(parent);
+    if (parent.process->group_exiting)
+        return -EINTR;
     auto &space = *parent.process->address_space;
     // 共有スタックで親子を復帰させると互いのフレームを上書きする。vforkは別経路が必要。
     if (!r.rsi)
@@ -182,8 +189,7 @@ long clone_shared(Thread_state &parent, Registers const &r)
         return -EFAULT;
     if ((flags & Settls) && r.r8 >= 0x0000800000000000ULL)
         return -EPERM;
-    collect_workers();
-    if (workers.size() >= Max_workers || (!(flags & Thread) && parent.process->children.size() >= Max_children))
+    if (workers.size() >= Max_workers)
         return -EAGAIN;
     long error;
     uint32_t tid = allocate_tid(*parent.process, &error, flags & Thread);
@@ -219,7 +225,12 @@ long clone_shared(Thread_state &parent, Registers const &r)
     thread.comm = parent.comm;
     thread.filter = parent.filter;
     thread.suspend = parent.suspend;
-    thread.nice = parent.nice;
+    thread.nice = parent.scheduling_policy.child_nice(parent.nice);
+    thread.scheduling_policy = parent.scheduling_policy.child();
+    thread.scheduling_group = parent.scheduling_group;
+    thread.no_new_privs = parent.no_new_privs;
+    thread.timer_slack = parent.timer_slack;
+    process->sync_scheduling = parent.process->sync_scheduling;
     thread.files = flags & Files ? parent.files : std::make_shared<Fd_table>(*parent.files);
     thread.filesystem = flags & Fs ? parent.filesystem : std::make_shared<Fs_context>(*parent.filesystem);
     if (!(flags & Thread)) {
@@ -230,7 +241,7 @@ long clone_shared(Thread_state &parent, Registers const &r)
     thread.clear_child_tid = flags & Clear_tid ? r.r10 : 0;
     prepare_child_execution(thread, parent, r, flags);
     register_thread(thread);
-    error = create_native_thread(&worker->native, run_guest, worker.get(), tid);
+    error = create_native_thread(&worker->native, run_guest, worker.get(), true);
     if (error < 0) {
         if (record) {
             record_exit(*process);
@@ -243,7 +254,7 @@ long clone_shared(Thread_state &parent, Registers const &r)
     }
     if (record)
         parent.process->children.push_back(record);
-    // 子はruntime mutex取得まで待つので、TID公開と所有権の確立を先に完了できる。
+    // 子は両ロック取得まで待つので、TID公開と所有権の確立を先に完了できる。
     if (flags & Parent_tid)
         std::memcpy(reinterpret_cast<void *>(r.rdx), &tid, sizeof(tid));
     if (flags & Child_tid)
@@ -256,19 +267,36 @@ long clone_shared(Thread_state &parent, Registers const &r)
     return tid;
 }
 
+// execの失敗し得る準備をすべて終えてから呼ぶ。呼出元が残るので親への終了通知は発生しない。
+void retire_exec_peers(Thread_state &thread)
+{
+    auto &process = *thread.process;
+    if (process.threads.size() > 1) {
+        stop_group(thread, 0);
+        process.group_exiting = false;
+    }
+    // 非leaderによるexecでも、新imageは元のプロセスのPIDをTIDとして開始する。
+    if (thread.tid != process.pid) {
+        device_thread_exit(thread.tid);
+        if (process.family) process.family->retire_id(thread.tid);
+        thread.tid = process.pid;
+    }
+}
+
 void exit_thread(Thread_state &thread, int status, bool group)
 {
     auto &process = *thread.process;
-    if (thread.exited)
+    if (thread.exited())
         return;
     // 最初の終了要求を採用する。競合したexit_groupが互いの完了を待つ循環を作らない。
     if (group && !process.group_exiting)
         stop_group(thread, status);
     thread.exit_status = process.group_exiting ? process.group_status : status;
-    thread.exited = true;
+    thread.phase = Thread_phase::Exited;
+    if (process.family && thread.tid != process.pid) process.family->retire_id(thread.tid);
     device_thread_exit(thread.tid);
     thread.next_image.reset();
-    thread.refresh_getpid_cache();
+    thread.refresh_id_cache();
     thread.collect_cached_calls();
     if (thread.clear_child_tid && process.address_space->writable(thread.clear_child_tid, 4)) {
         __atomic_store_n(reinterpret_cast<int *>(thread.clear_child_tid), 0, __ATOMIC_RELEASE);
@@ -288,6 +316,7 @@ void exit_thread(Thread_state &thread, int status, bool group)
                 fail("Cannot release exiting thread stack");
         }
     }
+    process.retired_counters.add(thread.counters);
     auto &threads = process.threads;
     threads.erase(std::remove(threads.begin(), threads.end(), &thread), threads.end());
     --process.address_space->execution_threads;
@@ -303,22 +332,22 @@ void exit_thread(Thread_state &thread, int status, bool group)
         process.exit_status = thread.exit_status;
         process_exited(thread);
     }
-    runtime_notify();
+    notify_control_change();
 }
 
 extern "C" [[noreturn]] void capcomp_abort_thread(Thread_state *thread)
 {
-    runtime_lock();
+    lock_state();
     exit_thread(*thread, thread->process->group_status, false);
     int status = thread->exit_status;
-    runtime_unlock();
+    unlock_state();
     // libpthreadの終了・join経路は飛ばさず、保存済みのnative呼出元へ戻す。
-    capcomp_finish(status);
+    capcomp_finish(status, &thread->execution);
 }
 
 void finish_runtime()
 {
-    runtime_lock();
+    lock_state();
     // rootのSYS_exitも他スレッドを即破棄しない。停止後もnative Threadの回収完了まで待つ。
     for (;;) {
         bool running = false;
@@ -327,11 +356,11 @@ void finish_runtime()
                 running = true;
         if (!running)
             break;
-        runtime_wait();
+        wait_state_change();
     }
     collect_workers();
     drain_native_children();
-    runtime_unlock();
+    unlock_state();
     finish_control();
     finish_receiver();
     finish_socket_receiver();

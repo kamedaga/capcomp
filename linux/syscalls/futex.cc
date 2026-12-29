@@ -29,6 +29,8 @@ long Shared_futex::prepare(size_t count)
     }
     slots = count;
     semaphores = std::move(created);
+    // forkやFD転送で共有を始めるとき、既存のローカル待機も共有側に登録し直す。
+    local.notify();
     return 0;
 }
 
@@ -226,7 +228,7 @@ struct Local_shared_wait {
     L4::Cap<L4::Semaphore> semaphore;
     bool interrupted = false;
 };
-// native Task内のsignal処理から待機を解除するため、runtime mutex内だけで参照する。
+// native Task内のsignal処理から待機を解除するため、Processロック内だけで参照する。
 std::vector<Local_shared_wait *> local_shared_waits;
 
 l4_timeout_t wait_timeout(timespec const &now, timespec const &deadline)
@@ -293,10 +295,7 @@ long wait_shared(Thread_state &thread, uintptr_t address, Shared_futex &futex, s
         local.interrupted = false;
         // downの直前にupされてもkernel semaphoreは通知を保持する。
         auto timeout = timed ? wait_timeout(now, deadline) : L4_IPC_NEVER;
-        runtime_unlock();
-        ipc_error = l4_error(local.semaphore->down(timeout));
-        runtime_lock();
-        control_checkpoint(thread);
+        ipc_error = wait_semaphore(thread, local.semaphore, timeout);
     }
     {
         Shared_lock lock(futex, family);
@@ -310,7 +309,7 @@ long wait_shared(Thread_state &thread, uintptr_t address, Shared_futex &futex, s
     return result;
 }
 
-// 値の照合・登録・起床は、呼出側のruntime mutexで一つの操作として扱う。
+// 値の照合・登録・起床は、呼出側のProcessロックで一つの操作として扱う。
 std::vector<Waiter *> waiters;
 
 int wake(Address_space *space, uintptr_t address, int count, uint32_t bits)
@@ -377,7 +376,7 @@ long prepare_deadline(Address_space const &space, uintptr_t timeout, unsigned op
         deadline.tv_sec = time.seconds;
         deadline.tv_nsec = time.nanoseconds;
     } else {
-        // runtimeの条件変数はREALTIMEを使うため、MONOTONICの絶対期限を換算する。
+        // 待機用の条件変数はREALTIMEを使うため、MONOTONICの絶対期限を換算する。
         timespec monotonic;
         clock_gettime(CLOCK_MONOTONIC, &monotonic);
         if (time.seconds > INT64_MAX - now.tv_sec - 1)
@@ -428,10 +427,7 @@ static long wait_notification(Thread_state &thread, L4::Cap<L4::Semaphore> semap
         return -EINTR;
     Local_shared_wait local{thread, semaphore};
     local_shared_waits.push_back(&local);
-    runtime_unlock();
-    long result = l4_error(semaphore->down(timeout));
-    runtime_lock();
-    control_checkpoint(thread);
+    long result = wait_semaphore(thread, semaphore, timeout);
     local_shared_waits.erase(std::remove(local_shared_waits.begin(), local_shared_waits.end(), &local),
                              local_shared_waits.end());
     if (thread.process->group_exiting || signal_ready(thread))
@@ -443,19 +439,21 @@ static long wait_notification(Thread_state &thread, L4::Cap<L4::Semaphore> semap
 
 long wait_native_notification(Thread_state &thread, L4::Cap<L4::Semaphore> semaphore)
 {
+    Process_guard guard;
     return wait_notification(thread, semaphore, L4_IPC_NEVER);
 }
 
 long wait_shared_event(Thread_state &thread, Shared_futex &futex, uint32_t *sequence, uint32_t expected,
                        timespec const *deadline)
 {
+    Process_guard guard;
     if (!futex.ready()) {
         if (thread.process->group_exiting || signal_ready(thread))
             return -EINTR;
-        if (deadline)
-            return runtime_wait_until(*deadline) == ETIMEDOUT ? -ETIMEDOUT : 0;
-        runtime_wait();
-        return 0;
+        // リングの確認から状態ロック再取得までに届いた通知を取りこぼさない。
+        if (__atomic_load_n(sequence, __ATOMIC_ACQUIRE) != expected)
+            return -EAGAIN;
+        return futex.local.wait(thread, deadline) == ETIMEDOUT ? -ETIMEDOUT : 0;
     }
     return wait_shared(thread, reinterpret_cast<uintptr_t>(sequence), futex, 0,
                        expected, UINT32_MAX, deadline != nullptr, deadline ? *deadline : timespec{});
@@ -465,7 +463,8 @@ void wake_shared_event(Process_family const *family, Shared_futex &futex)
 {
     if (futex.ready())
         wake_shared_impl(futex.owner_id ? nullptr : family, futex, 0, INT_MAX, UINT32_MAX);
-    runtime_notify();
+    else
+        futex.local.notify();
 }
 
 void notify_shared_futex_interrupts()

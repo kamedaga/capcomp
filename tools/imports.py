@@ -9,7 +9,9 @@ for path in sys.argv[1:]:
     symbols = subprocess.check_output(['nm', '-D', '--format=posix', path], text=True)
     for line in symbols.splitlines():
         name, kind = line.split()[:2]
-        if kind == 'U':
+        # libstdc++ probes this weak symbol to select atomic shared_ptr counts.
+        # The runtime always links pthread, including for a single guest thread.
+        if kind == 'U' or (kind == 'w' and name == 'pthread_cancel'):
             required.add(name)
         elif kind not in ('w', 'v'):
             provided.add(name)

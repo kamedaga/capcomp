@@ -33,7 +33,8 @@ long attach_view(L4::Cap<L4Re::Dataspace> cap, size_t bytes, unsigned char *&dat
     auto flags = writable ? L4Re::Rm::F::RW : L4Re::Rm::F::R;
     long result = L4Re::Env::env()->rm()->attach(&data, bytes,
         flags | L4Re::Rm::F::Search_addr | L4Re::Rm::F::No_eager_map,
-        L4::Ipc::make_cap(cap, writable ? L4_CAP_FPAGE_RW : L4_CAP_FPAGE_R));
+        L4::Ipc::make_cap(cap, writable ? L4_CAP_FPAGE_RW : L4_CAP_FPAGE_R),
+        0, bytes >= L4_SUPERPAGESIZE ? L4_SUPERPAGESHIFT : L4_PAGESHIFT);
     if (result < 0) {
         data = nullptr;
         return result;
@@ -76,7 +77,39 @@ long assign_owner(Memory_backing &backing)
     return 0;
 }
 
-long resize(File_object &file, size_t size, L4::Cap<L4Re::Mem_alloc> memory)
+long replace_storage(File_object &file, L4::Cap<L4Re::Mem_alloc> memory,
+                     size_t bytes, size_t preserve)
+{
+    Memory_backing replacement;
+    // 大きな新規領域ではスーパーページを試し、連続領域が取れなければ通常の割当てに戻す。
+    if (!preserve && bytes >= L4_SUPERPAGESIZE) {
+        replacement.cap = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
+        if (replacement.cap.is_valid()
+            && memory->alloc(bytes, replacement.cap.get(),
+                             L4Re::Mem_alloc::Continuous, L4_SUPERPAGESHIFT) < 0)
+            replacement.cap.reset();
+    }
+    if (!replacement.cap.is_valid()) {
+        long result = replacement.create(bytes, memory);
+        if (result < 0)
+            return memory_error(result);
+    }
+    unsigned char *data = nullptr;
+    long result = attach_view(replacement.dataspace(), bytes, data, true);
+    if (result < 0)
+        return memory_error(result);
+    // Moe の新規領域はゼロ初期化済み。常用する写像へ直接コピーし、成功後に旧実体を外す。
+    if (preserve)
+        std::memcpy(data, file.data, preserve);
+    if (L4Re::Env::env()->rm()->detach(file.data, nullptr) < 0)
+        fail("Cannot detach old memfd view");
+    file.data = data;
+    file.shared_backing->cap = std::move(replacement.cap);
+    file.shared_backing->memfd_capacity = bytes;
+    return 0;
+}
+
+long resize(File_object &file, size_t size, L4::Cap<L4Re::Mem_alloc> memory, bool from_write = false)
 {
     auto &backing = *file.shared_backing;
     auto &header = memfd_header(backing);
@@ -91,28 +124,26 @@ long resize(File_object &file, size_t size, L4::Cap<L4Re::Mem_alloc> memory)
     // Dataspaceの容量変更APIがない。共有済みのcapを差し替えると他Taskの写像と乖離する。
     if (backing.memfd_published)
         return -EOPNOTSUPP;
-    if (capacity(size) == capacity(old_size)) {
-        if (size < old_size)
-            std::memset(file.data + size, 0, old_size - size);
-        else
-            std::memset(file.data + old_size, 0, size - old_size);
-    } else {
+    size_t required = capacity(size);
+    if (required > backing.memfd_capacity || required < capacity(old_size)) {
         if (!memory.is_valid())
             return -EACCES;
-        Memory_backing replacement;
-        replacement.file = true;
-        long result = replacement.create(capacity(size), memory, file.data, std::min(old_size, size));
+        size_t bytes = required;
+        // 小刻みな追記は約 1.5 倍ずつ確保する。ftruncate や縮小時は必要なページ数に戻す。
+        if (from_write && old_size) {
+            size_t reserve = backing.memfd_capacity + rounded(backing.memfd_capacity / 2);
+            bytes = std::max(required, std::min(reserve, Mmap_large_end - Mmap_large_start));
+        }
+        size_t preserve = std::min(old_size, size);
+        long result = replace_storage(file, memory, bytes, preserve);
+        // 先取り分だけがクォータを超える場合でも書き込めるようにする。
+        if (result == -ENOMEM && bytes > required)
+            result = replace_storage(file, memory, required, preserve);
         if (result < 0)
-            return memory_error(result);
-        unsigned char *data = nullptr;
-        result = attach_view(replacement.dataspace(), capacity(size), data, true);
-        if (result < 0)
-            return memory_error(result);
-        // 新しい実体とnative aliasの準備が成功してから旧実体を解放する。
-        if (L4Re::Env::env()->rm()->detach(file.data, nullptr) < 0)
-            fail("Cannot detach old memfd view");
-        file.data = data;
-        backing.cap = std::move(replacement.cap);
+            return result;
+    } else if (size < old_size) {
+        // 同じページ内の切り詰めでも、再拡張時に旧データを見せない。
+        std::memset(file.data + size, 0, old_size - size);
     }
     backing.size = rounded(size);
     __atomic_store_n(&header.length, size, __ATOMIC_RELEASE);
@@ -167,6 +198,7 @@ long make_ram_file(Address_space &space, char const *name, size_t length, uint32
     if (result < 0)
         return memory_error(result);
     backing->size = 0;
+    backing->memfd_capacity = Page_size;
     memfd_header(*backing) = {Magic, 0, (uint64_t(native_pid()) << 32) | next_inode++, seals, 0, 0};
     std::memcpy(memfd_header(*backing).name, name, length);
     if (assign_owner(*backing) < 0)
@@ -249,7 +281,7 @@ long transfer_memfd(Thread_state &thread, File_description &description, Io_vect
         if (start > INT64_MAX || total > uint64_t(INT64_MAX) - start)
             return -EFBIG;
         if (start + total > file_size) {
-            long result = resize(file, start + total, thread.process->address_space->memory);
+            long result = resize(file, start + total, thread.process->address_space->memory, true);
             if (result < 0)
                 return result;
             file_size = start + total;

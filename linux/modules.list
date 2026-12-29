@@ -8,6 +8,7 @@ roottask moe rom/capcomp.cfg
 module l4re
 module ned
 module capcomp.cfg
+module scheduler-proxy
 module capcomp-runtime
 module[nostrip] linux-comp.so
 module resources-linux
@@ -26,6 +27,7 @@ roottask moe rom/capcomp.cfg dynamic
 module l4re
 module ned
 module capcomp.cfg
+module scheduler-proxy
 module capcomp-runtime
 module[nostrip] linux-comp.so
 module dynamic-hello
@@ -37,6 +39,7 @@ roottask moe rom/capcomp.cfg bypass-dynamic
 module l4re
 module ned
 module capcomp.cfg
+module scheduler-proxy
 module capcomp-runtime
 module[nostrip] linux-comp.so
 module dynamic-bypass
@@ -50,6 +53,7 @@ roottask moe rom/capcomp.cfg busybox
 module l4re
 module ned
 module capcomp.cfg
+module scheduler-proxy
 module capcomp-runtime
 module[nostrip] linux-comp.so
 module busybox
@@ -62,6 +66,7 @@ roottask moe rom/capcomp.cfg sqlite
 module l4re
 module ned
 module capcomp.cfg
+module scheduler-proxy
 module capcomp-runtime
 module[nostrip] linux-comp.so
 module sqlite3
@@ -77,6 +82,7 @@ roottask moe rom/capcomp.cfg shell
 module l4re
 module ned
 module capcomp.cfg
+module scheduler-proxy
 module capcomp-runtime
 module[nostrip] linux-comp.so
 module busybox
@@ -88,6 +94,7 @@ roottask moe rom/capcomp.cfg exec
 module l4re
 module ned
 module capcomp.cfg
+module scheduler-proxy
 module capcomp-runtime
 module[nostrip] linux-comp.so
 module exec-probe
@@ -98,6 +105,7 @@ roottask moe rom/capcomp.cfg dash
 module l4re
 module ned
 module capcomp.cfg
+module scheduler-proxy
 module capcomp-runtime
 module[nostrip] linux-comp.so
 module dash-linux
@@ -113,3 +121,11 @@ module module.cfg
 module capcomp-runtime
 module[nostrip] test-module.so
 module[nostrip] companion.so
+
+entry capcomp_migration
+roottask moe rom/migration.cfg
+module l4re
+module ned
+module migration.cfg
+module scheduler-proxy
+module migration-test

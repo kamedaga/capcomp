@@ -57,6 +57,7 @@ struct Unix_socket {
     bool passcred = false;
     std::vector<L4Re::Util::Unique_cap<L4::Semaphore>> waiters;
     void notify_waiters();
+    Wait_queue incoming;
     std::deque<Pending> pending;
     std::deque<Datagram> datagrams;
     size_t queued_bytes = 0;

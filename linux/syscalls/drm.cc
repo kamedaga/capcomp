@@ -369,8 +369,12 @@ long drm_ioctl(Thread_state &thread, Registers const &r)
     }
     case 0x45: { // RESOURCE_INFO
         auto p = argument<Info>(space, r);
-        if (!p || !drm.get(p->handle)) return -EINVAL;
-        p->size = drm.get(p->handle)->size;
+        auto gem = p ? drm.get(p->handle) : nullptr;
+        if (!gem) return -EINVAL;
+        // RESOURCE_INFO の size はゲスト側のバッキング長。GPU 専用画像には
+        // MAP できる領域がなく、Mesa はこの値を見てステージング転送を選ぶ。
+        // dma-buf の論理サイズは fstat とインポート時の検証用に保持する。
+        p->size = gem->token.is_valid() ? 0 : gem->size;
         p->id = resource_id(session, p->handle);
         p->blob = 0;
         return 0;

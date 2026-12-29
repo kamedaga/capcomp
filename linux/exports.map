@@ -1,6 +1,7 @@
 {
     global:
         capcomp_main;
+        capcomp_preserves_x87;
         extern "C++" {
             Capcomp::clone_process*;
             Capcomp::prepare_id_change*;
@@ -21,6 +22,7 @@
             Capcomp::connect_peer*;
             Capcomp::publish_socket*;
             Capcomp::create_unix_socket*;
+            Capcomp::make_packet_channel*;
             Capcomp::open_path*;
             Capcomp::prepare_path_change*;
             Capcomp::change_named_path*;
@@ -37,14 +39,20 @@
             Capcomp::write_fd_caps*;
             Capcomp::append_fd_caps*;
             Capcomp::Address_space::*;
+            Capcomp::Guest_access::*;
             Capcomp::Memory_backing::*;
             Capcomp::Local_dataspace::*;
             Capcomp::Guest_reservation::*;
             Capcomp::change_mappings*;
             Capcomp::Readiness_source::*;
             Capcomp::create_native_thread*;
-            Capcomp::runtime_*;
-            Capcomp::active_syscall;
+            Capcomp::lock_state*;
+            Capcomp::Process_guard::*;
+            Capcomp::unlock_state*;
+            Capcomp::Wait_queue::*;
+            Capcomp::wait_state_change*;
+            Capcomp::notify_state_change*;
+            Capcomp::current_guest_tid*;
             Capcomp::signal_ready*;
         };
     local: *;

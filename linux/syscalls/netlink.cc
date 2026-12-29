@@ -188,7 +188,7 @@ long netlink_io(Thread_state &thread, Registers const &r, std::shared_ptr<Netlin
     while (input && sock->queue.empty()) {
         if (nonblock) return -EAGAIN;
         if (signal_ready(thread) || thread.process->group_exiting) return -EINTR;
-        runtime_wait();
+        wait_state_change();
     }
     Message m{};
     std::vector<Io_vector> vectors;

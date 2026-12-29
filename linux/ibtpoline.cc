@@ -22,6 +22,8 @@ namespace Capcomp {
 namespace {
 extern "C" unsigned char const capcomp_ibt_stubs[], capcomp_ibt_dynamic[];
 
+extern "C" unsigned char const capcomp_ibt_vector[], capcomp_ibt_saved_arg[];
+
 extern "C" uint16_t capcomp_anchor_selector;
 
 // ITASから呼ばれた時点ではFS/GSはARTのもの。ここではlibcやmutexを使わず、
@@ -35,7 +37,7 @@ void null_fault(int, siginfo_t *info, void *frame)
         || regs[REG_TRAPNO] != 14)
         __builtin_trap();
     Execution_context *ctx;
-    asm volatile("movw %1, %%gs; movq %%gs:8, %0"
+    asm volatile("movw %1, %%fs; movq %%fs:8, %0"
                  : "=r"(ctx) : "m"(capcomp_anchor_selector) : "memory");
     ctx->anchor[6] = ip;
     ctx->fault_address = address;
@@ -79,6 +81,23 @@ bool plan_site(ZydisDecoder const &decoder, unsigned char const *code, size_t si
     if (site - first >= sizeof(sixth) && !std::memcmp(code + site - 5, sixth, 5)
         && capcomp_instruction_boundary(code, site, site - 5)) {
         patch = {site - 5, 7, uint32_t(uintptr_t(capcomp_ibt_dynamic)), Source::Dynamic};
+        return true;
+    }
+    // 引数配列から最後に r9 と rsi を読むラッパ。退避した読み込みはスタブで行う。
+    constexpr unsigned char vector_args[] = {0x4c, 0x8b, 0x4e, 0x28, 0x48, 0x8b, 0x76, 0x08};
+    if (site - first >= sizeof(vector_args) &&
+        !std::memcmp(code + site - sizeof(vector_args), vector_args, sizeof(vector_args)) &&
+        capcomp_instruction_boundary(code, site, site - sizeof(vector_args))) {
+        patch = {site - sizeof(vector_args), sizeof(vector_args) + 2,
+                 uint32_t(uintptr_t(capcomp_ibt_vector)), Source::Dynamic};
+        return true;
+    }
+    // mov rdi,rbx; push imm8; pop rax は番号だけでは call の幅に足りない。
+    if (site - first >= 6 && !std::memcmp(code + site - 6, "\x48\x89\xfb\x6a", 4)
+        && code[site - 2] < 128 && code[site - 1] == 0x58
+        && capcomp_instruction_boundary(code, site, site - 6)) {
+        auto slot = capcomp_ibt_saved_arg + sizeof(uintptr_t) * code[site - 2];
+        patch = {site - 6, 8, uint32_t(uintptr_t(slot)), Source::Dynamic};
         return true;
     }
     for (size_t start = first; start < site; ++start) {
@@ -178,7 +197,9 @@ void install_fault_handler()
     // ゲストGSでITASのインラインpage-inを実行すると、UTCBを取得できない。
     // このtaskのfaultだけを通常のpager IPCに戻して元のPCを受け取る。
     if (!itas.is_valid() || itas->disable_pf_tramp() < 0)
-        fail("Cannot select pager IPC for IBTpoline");
+        fail("Cannot select pager IPC for guest GS");
+    if (!use_ibtpoline)
+        return;
     struct sigaction action{}, old{};
     action.sa_flags = SA_SIGINFO;
     action.sa_sigaction = null_fault;
@@ -188,7 +209,8 @@ void install_fault_handler()
 
 long rewrite_ibt(unsigned char *code, std::vector<size_t> const &sites)
 {
-    if (uintptr_t(capcomp_ibt_dynamic) > INT32_MAX
+    if (uintptr_t(capcomp_ibt_dynamic) > INT32_MAX || uintptr_t(capcomp_ibt_vector) > INT32_MAX
+        || uintptr_t(capcomp_ibt_saved_arg) + 128 * sizeof(uintptr_t) > INT32_MAX
         || uintptr_t(capcomp_ibt_stubs) + CAPCOMP_IBT_STRIDE * Syscall_limit > UINT32_MAX)
         return -EOVERFLOW;
     ZydisDecoder decoder;
@@ -210,6 +232,9 @@ long rewrite_ibt(unsigned char *code, std::vector<size_t> const &sites)
         auto const &patch = patches[i];
         auto p = code + patch.start;
         if (patch.source == Source::Dynamic) {
+            // 戻り先は必ず元の syscall 直後に揃える。
+            std::memset(p, 0x90, patch.length - 7);
+            p += patch.length - 7;
             std::memcpy(p, "\xff\x14\x25", 3); // call *disp32
             std::memcpy(p + 3, &patch.target, 4);
         } else {

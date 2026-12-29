@@ -112,7 +112,7 @@ long epoll_move_source(File_description &file, Readiness_source &source)
             previous->unsubscribe(watch.get());
         epoll_queue(watch);
     }
-    runtime_notify();
+    notify_state_change();
     return 0;
 }
 
@@ -197,7 +197,7 @@ long control_epoll(Thread_state &thread, Registers const &r)
     watch->events = event.events;
     watch->data = event.data;
     epoll->queue(watch);
-    runtime_notify();
+    notify_state_change();
     return 0;
 }
 
@@ -289,7 +289,7 @@ long wait_epoll(Thread_state &thread, Registers const &r)
     if (!thread.process->address_space->readable(r.r8, sizeof(uint64_t)))
         return -EFAULT;
     uint64_t old_mask = thread.signal_mask;
-    // syscall全体をruntime mutexで直列化しているため、mask変更と待機の間に配送されない。
+    // 一時maskの設定・待機登録・復元は両ロック下で行う。
     std::memcpy(&thread.signal_mask, reinterpret_cast<void const *>(r.r8), sizeof(uint64_t));
     thread.signal_mask &= ~((uint64_t(1) << 8) | (uint64_t(1) << 18));
     long result = wait_epoll_events(thread, r);

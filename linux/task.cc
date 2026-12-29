@@ -58,7 +58,7 @@ void Process_family::mark_task_dead(uint32_t pid)
     auto bits = reinterpret_cast<uint32_t *>(ids.data + Page_size);
     __atomic_fetch_or(bits + pid / 32, uint32_t(1) << (pid % 32), __ATOMIC_RELEASE);
     __atomic_add_fetch(&control().death_generation, 1, __ATOMIC_RELEASE);
-    runtime_notify();
+    notify_state_change();
 }
 
 long Local_dataspace::attach(size_t bytes, L4Re::Rm::Flags flags, size_t offset)
@@ -151,7 +151,7 @@ long Native_task::add_named(char const *name, L4::Cap<void> source, L4_cap_fpage
     return result;
 }
 
-long Native_task::create(L4::Cap<L4Re::Mem_alloc> memory, Task_setup &setup)
+long Native_task::create(L4::Cap<L4Re::Mem_alloc> memory, L4::Cap<L4::Thread> receiver, Task_setup &setup)
 {
     // 同じ Task 内の clone や養子の監視には native の slot を消費しない。
     task = L4Re::Util::make_unique_del_cap<L4::Task>();
@@ -180,7 +180,7 @@ long Native_task::create(L4::Cap<L4Re::Mem_alloc> memory, Task_setup &setup)
     result = l4_error(env->factory()->create(thread.get()));
     if (result < 0)
         return result;
-    return l4_error(env->factory()->create_gate(parent.get(), child_receiver(), uintptr_t(pid) << 2));
+    return l4_error(env->factory()->create_gate(parent.get(), receiver, uintptr_t(pid) << 2));
 }
 
 namespace {
@@ -343,9 +343,8 @@ long prepare_native_stack(Native_task &child, L4::Cap<L4Re::Mem_alloc> memory,
 }
 }
 
-long Native_task::start(L4::Cap<L4Re::Mem_alloc> memory)
+long Native_task::prepare_start(L4::Cap<L4Re::Mem_alloc> memory)
 {
-    auto env = L4Re::Env::env();
     Local_dataspace binary;
     Elf64_Ehdr header;
     long result = load_native_image(*this, memory, binary, header);
@@ -355,8 +354,8 @@ long Native_task::start(L4::Cap<L4Re::Mem_alloc> memory)
     result = map_native_environment(*this, memory, kip);
     if (result < 0)
         return result;
-    uintptr_t sp = 0;
-    result = prepare_native_stack(*this, memory, header, kip, sp);
+    entry = header.e_entry;
+    result = prepare_native_stack(*this, memory, header, kip, initial_sp);
     if (result < 0)
         return result;
 
@@ -365,12 +364,15 @@ long Native_task::start(L4::Cap<L4Re::Mem_alloc> memory)
     attributes.pager(L4::Cap<void>(Rm_slot));
     attributes.exc_handler(L4::Cap<void>(Parent_slot));
     attributes.bind(reinterpret_cast<l4_utcb_t *>(Native_utcb), task.get());
-    result = l4_error(thread->control(attributes));
+    return l4_error(thread->control(attributes));
+}
+
+long Native_task::start()
+{
+    auto env = L4Re::Env::env();
+    long result = l4_error(env->scheduler()->run_thread(thread.get(), l4_sched_param(2)));
     if (result < 0)
         return result;
-    result = l4_error(env->scheduler()->run_thread(thread.get(), l4_sched_param(2)));
-    if (result < 0)
-        return result;
-    return l4_error(thread->ex_regs(header.e_entry, sp, 0));
+    return l4_error(thread->ex_regs(entry, initial_sp, 0));
 }
 }

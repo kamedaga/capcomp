@@ -171,6 +171,38 @@ long Region::import(L4::Cap<L4Re::Dataspace> dataspace)
     return attach_visible(true);
 }
 
+Guest_access::Guest_access(Address_space const &space, Mode mode)
+: space(space), short_copy(mode == Mode::Short_copy)
+{
+    auto &lock = space.mapping_lock;
+    pthread_mutex_lock(&lock.mutex);
+    if (short_copy)
+        return;
+    ++lock.readers;
+    pthread_mutex_unlock(&lock.mutex);
+}
+
+Guest_access::~Guest_access()
+{
+    auto &lock = space.mapping_lock;
+    if (!short_copy) {
+        pthread_mutex_lock(&lock.mutex);
+        if (!--lock.readers)
+            pthread_cond_signal(&lock.idle);
+    }
+    pthread_mutex_unlock(&lock.mutex);
+}
+
+void const *Guest_access::input(uintptr_t address, size_t size) const
+{
+    return space.readable(address, size) ? reinterpret_cast<void const *>(address) : nullptr;
+}
+
+void *Guest_access::output(uintptr_t address, size_t size) const
+{
+    return space.writable(address, size) ? reinterpret_cast<void *>(address) : nullptr;
+}
+
 bool Address_space::readable(uintptr_t address, size_t size) const
 {
     return accessible(address, size, PF_R);

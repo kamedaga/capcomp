@@ -5,7 +5,6 @@
 
 namespace Capcomp {
 constexpr uint64_t Snapshot_magic = 0x5a434f4d50464f55;
-constexpr size_t Fx_state_size = 512;
 constexpr size_t Max_elf_areas = 2;
 constexpr size_t Max_snapshot_regions = CAPCOMP_MAX_SEGMENTS + 1;
 constexpr size_t Max_snapshot_names = 1024;
@@ -63,6 +62,7 @@ struct Mapping_record {
     unsigned flags;
     bool prepared;
     bool dont_fork;
+    bool private_rom;
     uint16_t label_size;
     size_t file_base;
 };
@@ -95,6 +95,7 @@ struct Fork_snapshot {
     uintptr_t signal_stack;
     size_t signal_stack_size;
     uint32_t umask;
+    size_t file_cache_bytes;
     bool immutable_files;
     bool vfork;
     Signal_actions signal_actions;
@@ -102,6 +103,10 @@ struct Fork_snapshot {
     alignas(16) unsigned char fx[Fx_state_size];
     Guest_image_info info;
     int nice;
+    Scheduling_policy scheduling_policy;
+    uint32_t scheduling_group;
+    bool no_new_privs;
+    uint64_t timer_slack;
     std::array<char, 16> comm;
     Loaded_elf main_elf;
     Loaded_elf interpreter;
@@ -151,7 +156,7 @@ using Restored_backings = std::vector<std::shared_ptr<Memory_backing>>;
 void log_fork(char const *format, ...);
 long copy_region(Native_task &, Region const &, bool cow, Fork_snapshot &);
 long export_shared_backing(Memory_backing &, Native_task &, Backing_record &, bool inherit_mapping = true);
-long copy_mappings(Address_space const &, Native_task &, Fork_snapshot &, Copied_backings &);
+long copy_mappings(Address_space &, Native_task &, Fork_snapshot &, Copied_backings &);
 long copy_files(Thread_state &, Native_task &, Fork_snapshot &, Copied_backings &);
 void restore_regions(Address_space &, Fork_snapshot const &);
 Restored_backings restore_mappings(Address_space &, Fork_snapshot const &, size_t remaining);

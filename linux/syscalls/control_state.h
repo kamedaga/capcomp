@@ -1,4 +1,6 @@
 #pragma once
+#include "identity.h"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -18,6 +20,8 @@ struct Process_record {
     uint32_t stop_signal = 0;
     uint32_t executed = 0;
     uint32_t reaped = 0;
+    Ids uid{}, gid{};
+    std::array<char, 16> comm{};
     uint64_t pending = 0;
     uint64_t stops = 0;
     uint64_t continues = 0;
@@ -48,6 +52,7 @@ struct Family_control {
     uint32_t locked = 0;
     uint32_t terminal_generation = 0;
     uint32_t death_generation = 0;
+    uint64_t signal_generation = 0;
     Process_record processes[Max_processes];
     Terminal_state terminal;
 };

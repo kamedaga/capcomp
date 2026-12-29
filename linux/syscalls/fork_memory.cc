@@ -4,6 +4,7 @@
 #include <l4/re/env>
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 
 namespace Capcomp {
 // Moeの非連続Dataspace同士ならcopy_inが親の書込み権を取り消し、
@@ -103,7 +104,7 @@ long export_shared_backing(Memory_backing &backing, Native_task &child, Backing_
 // 大きな写像もまとめる。copy_inは使用区間だけをCoWで継承する。
 constexpr size_t Fork_slab_bytes = 64 * 1024 * 1024;
 
-long copy_mappings(Address_space const &space, Native_task &child,
+long copy_mappings(Address_space &space, Native_task &child,
                    Fork_snapshot &snapshot, Copied_backings &copied)
 {
     // 複数のプロセスを同時に動かしても、細かな写像ごとにMoeのgateを消費しない。
@@ -111,46 +112,50 @@ long copy_mappings(Address_space const &space, Native_task &child,
     L4Re::Util::Unique_cap<L4Re::Dataspace> slab;
     size_t used = Fork_slab_bytes;
     l4_cap_idx_t slab_slot = L4_INVALID_CAP;
+    std::unordered_map<Memory_backing const *, size_t> copied_index;
+    std::vector<Memory_backing *> pooled_backings;
+    std::vector<size_t> span_pooled_slot(space.mappings.spans.size(), SIZE_MAX);
     auto labels = snapshot.labels();
-    for (auto const &span : space.mappings.spans) {
+    for (size_t s = 0; s < space.mappings.spans.size(); ++s) {
+        auto const &span = space.mappings.spans[s];
         // vforkは親とアドレス空間を共有するのでDONTFORKの区間も必要。
         if (span.dont_fork && !snapshot.vfork)
             continue;
+        // copy_inで親の書込み権が失われる前に、次のfaultをRMで処理可能にする。
+        // 既存のページはそのまま残す。途中でforkに失敗してもRMの登録は有効。
+        if (span.backing->direct_page) {
+            long result = attach_mapping(space, span, true);
+            if (result < 0)
+                return result;
+            span.backing->direct_page = false;
+        }
         if (snapshot.mapping_count == snapshot.capacity)
             return -L4_ENOMEM;
+        auto found = copied_index.find(span.backing.get());
         size_t index = 0;
-        while (index < copied.size() && copied[index] != span.backing.get())
-            ++index;
-        if (index == copied.size()) {
+        bool is_pooled = false;
+        if (found == copied_index.end()) {
             // 分割区間ごとにコピーするとoffsetと実体の共有関係が失われる。実体ごとに一度だけ複製する。
             auto &backing = *span.backing;
             if (snapshot.vfork || backing.shared_futex || backing.read_only || backing.memfd) {
+                index = copied.size();
                 long result = export_shared_backing(*span.backing, child, snapshot.backings()[index]);
                 if (result < 0)
                     return result;
+                copied_index.emplace(&backing, index);
+                copied.push_back(&backing);
+            } else if (backing.size && backing.size <= Fork_slab_bytes / 2) {
+                // 親の同一slab上で連続する継承対象区間を後で1回のcopy_inにまとめる。
+                // restore_mappings() の連続性検査に合わせ、backing indexはソート後に採番する。
+                size_t p_idx = pooled_backings.size();
+                pooled_backings.push_back(&backing);
+                copied_index.emplace(&backing, p_idx | (size_t(1) << 63));
+                span_pooled_slot[snapshot.mapping_count] = p_idx;
+                is_pooled = true;
             } else {
+                index = copied.size();
                 l4_cap_idx_t slot = L4_INVALID_CAP;
-                bool pooled = backing.size && backing.size <= Fork_slab_bytes / 2;
-                size_t offset = 0;
-                if (pooled) {
-                    if (backing.size > Fork_slab_bytes - used) {
-                        slab = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
-                        if (!slab.is_valid())
-                            return -L4_ENOMEM;
-                        long error = space.memory->alloc(Fork_slab_bytes, slab.get());
-                        if (error >= 0)
-                            error = child.add_cap(slab.get(), L4_CAP_FPAGE_RWS, &slab_slot);
-                        if (error < 0)
-                            return error;
-                        used = 0;
-                    }
-                    slot = slab_slot;
-                    offset = used;
-                    long error = slab->copy_in(offset, backing.dataspace(), backing.pool_offset, backing.size);
-                    if (error < 0)
-                        return error;
-                    used += backing.size;
-                } else if (backing.size) {
+                if (backing.size) {
                     long error = clone_private(child, space.memory, backing.dataspace(),
                                                backing.pool_offset, backing.size, true, slot);
                     if (error < 0)
@@ -158,17 +163,81 @@ long copy_mappings(Address_space const &space, Native_task &child,
                 }
                 backing.cow = backing.size != 0;
                 snapshot.cow_bytes += backing.size;
-                snapshot.backings()[index] = {slot, backing.size, offset, backing.file, false, false, L4_INVALID_CAP, 0, pooled};
+                snapshot.backings()[index] = {slot, backing.size, 0, backing.file, false, false, L4_INVALID_CAP, 0, false};
+                copied_index.emplace(&backing, index);
+                copied.push_back(&backing);
             }
-            copied.push_back(&backing);
+        } else if (found->second & (size_t(1) << 63)) {
+            span_pooled_slot[snapshot.mapping_count] = found->second & ~(size_t(1) << 63);
+            is_pooled = true;
+        } else {
+            index = found->second;
         }
+        (void)is_pooled;
         if (span.label.size() > 256)
             return -L4_EINVAL;
         snapshot.mappings()[snapshot.mapping_count++] = {span.address, span.size, span.offset, index,
-            span.flags, span.prepared, span.dont_fork, uint16_t(span.label.size()), span.file_base};
+            span.flags, span.prepared, span.dont_fork, span.private_rom, uint16_t(span.label.size()), span.file_base};
         std::memcpy(labels, span.label.data(), span.label.size());
         labels += span.label.size();
     }
+    // 同じ親slab上の連続区間をまとめてcopy_inし、Moe IPC回数を削減する。
+    std::vector<size_t> order(pooled_backings.size());
+    for (size_t i = 0; i < order.size(); ++i)
+        order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        auto ka = pooled_backings[a]->dataspace().cap();
+        auto kb = pooled_backings[b]->dataspace().cap();
+        if (ka != kb) return ka < kb;
+        return pooled_backings[a]->pool_offset < pooled_backings[b]->pool_offset;
+    });
+    std::vector<size_t> remap(pooled_backings.size());
+    for (size_t i = 0; i < order.size();) {
+        auto &first = *pooled_backings[order[i]];
+        l4_cap_idx_t src_cap = first.dataspace().cap();
+        size_t run_start = first.pool_offset;
+        size_t run_size = first.size;
+        size_t j = i + 1;
+        while (j < order.size()) {
+            auto &next = *pooled_backings[order[j]];
+            if (next.dataspace().cap() != src_cap || next.pool_offset != run_start + run_size)
+                break;
+            if (run_size + next.size > Fork_slab_bytes / 2)
+                break;
+            run_size += next.size;
+            ++j;
+        }
+        if (run_size > Fork_slab_bytes - used) {
+            slab = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
+            if (!slab.is_valid())
+                return -L4_ENOMEM;
+            long error = space.memory->alloc(Fork_slab_bytes, slab.get());
+            if (error >= 0)
+                error = child.add_cap(slab.get(), L4_CAP_FPAGE_RWS, &slab_slot);
+            if (error < 0)
+                return error;
+            used = 0;
+        }
+        long error = slab->copy_in(used, first.dataspace(), run_start, run_size);
+        if (error < 0)
+            return error;
+        for (size_t k = i; k < j; ++k) {
+            auto &backing = *pooled_backings[order[k]];
+            size_t out_idx = copied.size();
+            backing.cow = true;
+            snapshot.cow_bytes += backing.size;
+            snapshot.backings()[out_idx] = {
+                slab_slot, backing.size, used + (backing.pool_offset - run_start),
+                backing.file, false, false, L4_INVALID_CAP, 0, true};
+            remap[order[k]] = out_idx;
+            copied.push_back(&backing);
+        }
+        used += run_size;
+        i = j;
+    }
+    for (size_t m = 0; m < snapshot.mapping_count; ++m)
+        if (span_pooled_slot[m] != SIZE_MAX)
+            snapshot.mappings()[m].backing = remap[span_pooled_slot[m]];
     snapshot.backing_count = copied.size();
     return 0;
 }
@@ -281,11 +350,12 @@ Restored_backings restore_mappings(Address_space &space, Fork_snapshot const &sn
         if (record.label_size > 256 || record.label_size > remaining)
             fail("Invalid mapping name length");
         mapping.dont_fork = record.dont_fork;
+        mapping.private_rom = record.private_rom;
         mapping.label.assign(labels, record.label_size);
         mapping.file_base = record.file_base;
         labels += record.label_size;
         remaining -= record.label_size;
-        if (long error = attach_mapping(mapping); error < 0) {
+        if (long error = attach_mapping(space, mapping, true); error < 0) {
             log_fork("[capcomp-fork] map=%zu address=%#lx bytes=%zu offset=%zu flags=%u label=%s\n",
                      i, record.address, record.size, record.offset, record.flags, mapping.label.c_str());
             fail("Cannot restore a guest mapping", error);

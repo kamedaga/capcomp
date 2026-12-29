@@ -208,6 +208,7 @@ long transfer_pipe(Thread_state &thread, File_description &file,
             auto endpoints = live_endpoints(pipe, state);
             if (write && !endpoints.readers) {
                 // SIGPIPEはこのwriteをしたthreadへ保留する。無視・mask・handlerはsignal配送で扱う。
+                Process_guard guard;
                 if (thread.process->signal_actions->entries[Signal_pipe].handler != Ignore_handler)
                     thread.pending_signals |= uint64_t(1) << (Signal_pipe - 1);
                 return transferred ? static_cast<long>(transferred) : -EPIPE;
@@ -244,7 +245,7 @@ long transfer_pipe(Thread_state &thread, File_description &file,
             // 他Taskが準備状態を変えた直後に登録した場合も見落とさない。
             continue;
         }
-        runtime_wait();
+        wait_state_change();
     }
 }
 }

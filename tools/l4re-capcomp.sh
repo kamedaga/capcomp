@@ -13,11 +13,14 @@ work_dir="$lab_dir/build/capcomp-tests"
 mode=${1:-run}
 selected_case=${L4RE_CASE:-all}
 jobs=${L4RE_JOBS:-8}
+cpus=${L4RE_CPUS:-1}
+[[ "$cpus" =~ ^[1-9][0-9]*$ && "$cpus" -le 64 ]] || fail 'L4RE_CPUS must be between 1 and 64.'
 [[ "$mode" == build || "$mode" == run || "$mode" == check ]] || fail 'Usage: l4re-capcomp.sh [build|run|check]'
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || fail 'L4RE_JOBS must be a positive integer.'
 case "$selected_case" in
     all) image_entry=capcomp ;;
     module) image_entry=capcomp_module ;;
+    migration) image_entry=capcomp_migration; cpus=4 ;;
     dynamic) image_entry=capcomp_dynamic ;;
     bypass-dynamic) image_entry=capcomp_bypass_dynamic ;;
     busybox) image_entry=capcomp_busybox ;;
@@ -25,7 +28,7 @@ case "$selected_case" in
     shell) image_entry=capcomp_shell ;;
     dash) image_entry=capcomp_dash ;;
     exec) image_entry=capcomp_exec ;;
-    *) fail 'L4RE_CASE must be all, module, dynamic, bypass-dynamic, busybox, sqlite, shell, dash, or exec.' ;;
+    *) fail 'L4RE_CASE must be all, module, migration, dynamic, bypass-dynamic, busybox, sqlite, shell, dash, or exec.' ;;
 esac
 [[ -x "$kernel_dir/fiasco" && -f "$l4re_dir/Makefile" ]] || fail 'Build Fiasco and L4Re first: make l4re-build'
 mkdir -p "$work_dir" "$lab_dir/logs"
@@ -36,7 +39,11 @@ if [[ -x "$project_dir/build/musl/bin/musl-gcc" ]]; then
 fi
 cp "$project_dir/tests/l4re/files/"{public,secret}.txt "$work_dir/"
 
-if [[ "$selected_case" == module ]]; then
+if [[ "$selected_case" == migration ]]; then
+    test_dir="$project_dir/tests/l4re/migration"
+    make -C "$test_dir" O="$l4re_dir" L4DIR="$source_dir" -j"$jobs"
+    cp "$test_dir/migration.cfg" "$l4re_dir/bin/amd64_gen/l4f/migration-test" "$work_dir/"
+elif [[ "$selected_case" == module ]]; then
     cp "$project_dir/tests/l4re/module.cfg" "$work_dir/"
     module_flags=(-O2 -shared -nostdlib -fPIC -ftls-model=initial-exec -fno-stack-protector
                   -I"$project_dir/include" -Wl,--hash-style=sysv,-z,now,-z,text)
@@ -129,11 +136,11 @@ esac
 make -C "$l4re_dir" "E=$image_entry" elfimage "MODULES_LIST=$port_dir/modules.list" \
     "MODULE_SEARCH_PATH=$project_dir/build:$kernel_dir:$port_dir:$work_dir"
 command=(/usr/bin/qemu-system-x86_64 -kernel "$l4re_dir/images/l4re_$image_entry.elf"
-    -machine q35 "${accelerator[@]}" -m 512 -smp 1 -display none
+    -machine q35 "${accelerator[@]}" -m 512 -smp "$cpus" -display none
     -serial stdio -monitor none -nic none -no-reboot)
 if [[ "$selected_case" == shell || "$selected_case" == dash ]]; then
     command=(/usr/bin/qemu-system-x86_64 -kernel "$l4re_dir/images/l4re_$image_entry.elf"
-        -machine q35 "${accelerator[@]}" -m 512 -smp 1 -display none
+        -machine q35 "${accelerator[@]}" -m 512 -smp "$cpus" -display none
         -chardev stdio,id=capcomp_console,signal=off,mux=on -serial chardev:capcomp_console
         -monitor none -nic none -no-reboot)
 fi

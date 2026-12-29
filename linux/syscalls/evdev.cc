@@ -67,13 +67,14 @@ long Evdev::read(Thread_state &thread, File_description &file, Registers const &
         if (thread.process->group_exiting || signal_ready(thread)) return -EINTR;
         long result = waiter.start();
         if (result < 0) return result;
-        if (file.offset == end()) runtime_wait();
+        if (file.offset == end()) wait_state_change();
     }
     auto limit = end();
-    auto out = reinterpret_cast<Record *>(r.rsi);
     auto count = std::min<uint64_t>(limit - file.offset, r.rdx / sizeof(Record));
     count = std::min<uint64_t>(count, Ring::Count);
-    if (!thread.process->address_space->writable(r.rsi, count * sizeof(Record))) return -EFAULT;
+    Guest_access access(*thread.process->address_space);
+    auto out = static_cast<Record *>(access.output(r.rsi, count * sizeof(Record)));
+    if (!out) return -EFAULT;
     for (size_t i = 0; i < count; ++i)
         out[i] = ring->records[(file.offset + i) % Ring::Count];
     // 読取り中に追い越された場合も、別フレームの一部を混ぜて返さない。

@@ -5,6 +5,8 @@
 #include "state.h"
 #include "device.h"
 #include "mapping_layout.h"
+#include "guest_access.h"
+#include "vm_profile.h"
 #include <l4/re/dataspace>
 #include <l4/re/rm>
 #include <l4/re/mem_alloc>
@@ -23,6 +25,8 @@
 namespace Capcomp {
 
 constexpr size_t Page_size = 4096;
+// 小さなファイル写像まで個別のDataspaceにすると、動的リンク時にRMのcap枠を使い切る。
+constexpr size_t Large_file_mapping = 512 * 1024;
 constexpr size_t Stack_size = 128 * 1024;
 constexpr uintptr_t Stack_address = 0x70000000;
 constexpr unsigned Syscall_limit = CAPCOMP_IBT_COUNT;
@@ -31,7 +35,8 @@ constexpr uintptr_t Lowest_mmap_start = 0x30000000;
 constexpr uintptr_t Mmap_end = 0x68000000;
 // 大きな仮想予約は低位TLS領域から分離する。
 constexpr uintptr_t Mmap_large_start = 0x1000000000ULL;
-constexpr uintptr_t Mmap_large_end = 0x1800000000ULL;
+// 16 GiB 境界への配置で一時的に倍の範囲を予約しても、既存の写像と共存できるようにする。
+constexpr uintptr_t Mmap_large_end = Mmap_large_start + (256ULL << 30);
 constexpr uintptr_t User_address_end = 0x0000800000000000;
 
 // 初期ELF・スタック・trampolineのロード用。実行中のmmapは下の予約・実体・区間で管理する。
@@ -143,6 +148,9 @@ static_assert(sizeof(Registers) == 128, "アセンブリの保存フレームと
 static_assert(offsetof(Registers, rcx) == 104, "RCXの復元位置と一致する必要があります。");
 static_assert(offsetof(Registers, flags) == 120, "フラグの復元位置と一致する必要があります。");
 
+// clone・fork・シグナルフレームには常に完全なFXSAVE64形式を渡す。
+void copy_guest_fx(void *destination, Execution_context const &execution, Registers const &r);
+
 struct Memory_slab;
 using Memory_slabs = std::array<std::shared_ptr<Memory_slab>, 64>;
 struct Memory_slab {
@@ -155,6 +163,8 @@ struct Memory_slab {
     std::weak_ptr<Memory_slabs> pool;
     // forkで子に渡した実体は通常のpoolに入らず、ページの寿命も子が管理する。
     bool sparse() const { return size > Small_bytes && !pool.expired(); }
+    // 全ての空きページが新規か、clear済みの場合だけ再ゼロ化を省略できる。
+    bool clean_free_pages = true;
     bool take(size_t bytes, size_t &offset);
     void release(size_t offset, size_t bytes);
     bool empty() const;
@@ -172,9 +182,13 @@ struct Memory_backing {
     bool read_only = false;
     bool memfd = false;
     bool memfd_published = false;
+    // 未公開の memfd の確保容量。size は mmap や fork に見せる論理長のページ丸め。
+    size_t memfd_capacity = 0;
     // vforkへ渡した実体は、別Taskの写像をこの管理表だけでは把握できない。
     bool externally_shared = false;
     bool cow = false;
+    // 未共有の匿名1ページだけは予約済みarenaへ直接mapする。fork前にRMへ移す。
+    bool direct_page = false;
     // MAP_SHAREDの実体と待機表は同じ範囲のTaskへ委譲する。
     std::shared_ptr<Shared_futex> shared_futex;
     L4Re::Util::Unique_cap<L4::Semaphore> change_notification;
@@ -183,18 +197,36 @@ struct Memory_backing {
     std::shared_ptr<Memory_slab> slab;
     size_t pool_offset = 0;
     L4::Cap<L4Re::Dataspace> dataspace() const { return slab ? slab->cap.get() : cap.get(); }
+    bool try_file_cow(L4::Cap<L4Re::Mem_alloc> memory, L4::Cap<L4Re::Dataspace> source,
+                      size_t offset, size_t bytes, bool parallel);
     long create(size_t bytes, L4::Cap<L4Re::Mem_alloc> memory,
                 unsigned char const *source = nullptr, size_t source_size = 0,
-                Dataspace_pool *pool = nullptr, bool *reused = nullptr);
+                Dataspace_pool *pool = nullptr, bool *reused = nullptr,
+                bool parallel = false);
+private:
+    long populate(L4::Cap<L4Re::Mem_alloc> memory, unsigned char const *source,
+                  size_t source_size, uintptr_t area);
 };
 using Guest_mapping = Mapping_span<Memory_backing>;
 
 class Dataspace_pool {
 public:
+    Dataspace_pool() = default;
+    Dataspace_pool(Dataspace_pool const &) = delete;
+    Dataspace_pool &operator=(Dataspace_pool const &) = delete;
+    ~Dataspace_pool();
+    static constexpr size_t Max_allocation = Memory_slab::Large_bytes / 4;
     // 空のslabの保持は1 MiBまで。使用中の実体はallocatorのquota内で増やせる。
-    long take(Memory_backing &backing, L4::Cap<L4Re::Mem_alloc> memory, bool &reused);
+    long take(Memory_backing &backing, L4::Cap<L4Re::Mem_alloc> memory, bool &reused,
+              bool parallel = false);
     bool reclaim();
 private:
+    friend struct Memory_backing;
+    static constexpr unsigned Staging_order = L4_PAGESHIFT + 5;
+    static constexpr size_t Staging_size = size_t(1) << Staging_order;
+    uintptr_t staging_area();
+    uintptr_t _staging_area = 0;
+    bool _staging_busy = false;
     std::shared_ptr<Memory_slabs> _slabs = std::make_shared<Memory_slabs>();
 };
 
@@ -256,10 +288,14 @@ struct Address_space {
         return large_mmap_area.contains(address, size) ? large_mmap_area : mmap_area;
     }
     std::vector<std::unique_ptr<Guest_reservation>> elf_areas;
+    mutable Mapping_lock mapping_lock;
+    Vm_profile vm_profile;
     Mapping_layout<Memory_backing> mappings;
     L4::Cap<L4Re::Mem_alloc> memory;
-    // 匿名領域と小さいprivateファイル写像でslabを共用する。VM共有時もruntime mutex内で操作する。
+    // 匿名領域と小さいprivateファイル写像でslabを共用する。写像の更新には両ロックが必要。
     Dataspace_pool memory_pool;
+    // fork/exec直後は表全体を確認し、以後はファイル末尾を含む編集だけ再確認する。
+    bool file_faults_dirty = true;
     std::vector<File_fault_range> reported_file_faults;
     bool readable(uintptr_t address, size_t size) const;
     bool writable(uintptr_t address, size_t size) const;
@@ -271,10 +307,12 @@ struct Address_space {
     uintptr_t entry() const { return interpreter.image.count ? interpreter.entry() : main_elf.entry(); }
 };
 
-long attach_mapping(Guest_mapping const &mapping);
-long change_mappings(Address_space &space, uintptr_t address, size_t size, std::vector<Guest_mapping> next,
+long attach_mapping(Address_space &space, Guest_mapping const &mapping, bool for_fork = false);
+long change_mappings(Address_space &space, uintptr_t address, size_t size, Mapping_layout<Memory_backing>::Edit edit,
                      bool reclaim_replaced = false);
-long prepare_executable(Address_space &space, Guest_mapping &mapping, bool unpublished);
+long copy_private_mapping(Address_space &space, Guest_mapping &mapping, bool parallel);
+long prepare_executable(Address_space &space, Guest_mapping &mapping, bool unpublished, bool parallel = false,
+                        size_t code_start = 0);
 long rewrite_ibt(unsigned char *code, std::vector<size_t> const &sites);
 inline bool verbose_startup = true;
 long rewrite_syscalls(unsigned char *code, size_t size);
@@ -288,14 +326,15 @@ struct File_namespace {
     struct Metadata {
         size_t size;
         uint32_t mode;
-        // 大きな不変ファイルも、別のfdが開いている間だけ再展開を省く。
+        // キャッシュを出た後も、別のfdが開いている間は再展開を省く。
         std::weak_ptr<File_object> live;
     };
     std::vector<Metadata> metadata;
     // R権限は不変性を意味しない。公開元が名前・内容の固定を約束した場合だけ再利用する。
     bool immutable = false;
-    static constexpr size_t Cache_entries = 16;
-    static constexpr size_t Cache_bytes = 1024 * 1024;
+    static constexpr size_t Cache_entries = 64;
+    static constexpr size_t Small_file_bytes = 1024 * 1024;
+    size_t cache_bytes = Small_file_bytes;
     std::shared_ptr<File_object> cached(std::string const &name) const;
     void remember(std::string const &name, std::shared_ptr<File_object> const &file);
     bool clear_cache();
@@ -355,11 +394,11 @@ inline uintptr_t syscall_entry()
     return reinterpret_cast<uintptr_t>(switch_guest_gs ? capcomp_gs_entry : capcomp_entry);
 }
 extern "C" int capcomp_check_trampoline(uintptr_t entry);
-extern "C" [[noreturn]] void capcomp_finish(long status);
+extern "C" [[noreturn]] void capcomp_finish(long status, Execution_context *context);
 // 入口でlibcを呼ぶ前に使うため、この関数はTLS非依存のL4 IPCだけで実装する。
-extern "C" long capcomp_set_fs(uintptr_t base);
+extern "C" long capcomp_set_fs(Execution_context *context, bool native);
 void install_fault_handler();
 void bind_child_fault_handler(Execution_context &context);
 void bind_execution(Execution_context &context);
-void unbind_execution();
+void unbind_execution(Execution_context &context);
 }

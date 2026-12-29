@@ -1,11 +1,9 @@
 #include "lifecycle.h"
 #include "identity.h"
 #include "control.h"
-#include "futex.h"
 #include <l4/re/env>
 #include <l4/re/protocols.h>
 #include <l4/sys/ipc.h>
-#include <l4/sys/scheduler>
 #include <l4/sys/utcb.h>
 #include <pthread-l4.h>
 #include <algorithm>
@@ -14,112 +12,6 @@
 #include <cstring>
 
 namespace Capcomp {
-pthread_mutex_t runtime_mutex;
-pthread_cond_t runtime_changed = PTHREAD_COND_INITIALIZER;
-
-namespace {
-struct Interruptible_wait {
-    Thread_state &thread;
-    Wait_queue &queue;
-};
-std::vector<Interruptible_wait *> sleeping;
-
-// Fiascoは所属CPUが許可されている限りそこに残す。許可されたCPUだけをTID順に使う。
-l4_umword_t guest_cpus;
-
-// 同じCPU上で計算が続いても、通信相手が既定の10 msを待たずに済むようにする。
-// 優先度とCPUの選択は従来どおり。実行中のスレッドなので設定失敗時は既定値で続ける。
-void set_guest_quantum(pthread_t id, l4_sched_cpu_set_t affinity)
-{
-    constexpr unsigned Quantum_us = 1000;
-    auto param = l4_sched_param(2, Quantum_us);
-    param.affinity = affinity;
-    L4::Cap<L4::Thread> thread(pthread_l4_cap(id));
-    auto scheduler = L4Re::Env::env()->scheduler();
-    if (l4_error(scheduler->run_thread(thread, param)) < 0)
-        std::fprintf(stderr, "[linux-comp] Cannot set guest time slice\n");
-}
-
-l4_sched_cpu_set_t guest_affinity(uint32_t tid)
-{
-    auto mask = guest_cpus;
-    unsigned index = tid % __builtin_popcountl(mask);
-    while (index--)
-        mask &= mask - 1;
-    return l4_sched_cpu_set(0, 0, mask & -mask);
-}
-}
-
-void initialize_scheduling()
-{
-    l4_umword_t mask;
-    if (cpu_mask(mask) < 0 || !(mask & (mask - 1))) {
-        if (int error = pthread_mutex_init(&runtime_mutex, nullptr))
-            fail("Cannot initialize runtime mutex", error);
-        return;
-    }
-
-    // 主Threadはローダーの配置を引き継ぐ。ページャと離すと初期化時のIPCがCPUをまたぐ。
-    guest_cpus = mask;
-    set_guest_quantum(pthread_self(), l4_sched_cpu_set(0, 0, mask));
-
-    // 複数CPUで競合するときは、待機列と所有権の移譲をFiascoのPI mutexに任せる。
-    pthread_mutexattr_t attr;
-    pthread_mutexattr_init(&attr);
-    if (int error = pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT))
-        fail("Cannot set runtime mutex protocol", error);
-    int error = pthread_mutex_init(&runtime_mutex, &attr);
-    pthread_mutexattr_destroy(&attr);
-    if (error)
-        fail("Cannot initialize runtime mutex", error);
-}
-
-void runtime_lock()
-{
-    if (int error = pthread_mutex_lock(&runtime_mutex))
-        fail("Cannot lock runtime mutex", error);
-}
-
-void runtime_unlock()
-{
-    if (int error = pthread_mutex_unlock(&runtime_mutex))
-        fail("Cannot unlock runtime mutex", error);
-}
-void runtime_wait()
-{
-    pthread_cond_wait(&runtime_changed, &runtime_mutex);
-    if (active_syscall)
-        control_checkpoint(*active_syscall);
-}
-int runtime_wait_until(timespec const &deadline)
-{
-    int result = pthread_cond_timedwait(&runtime_changed, &runtime_mutex, &deadline);
-    if (active_syscall)
-        control_checkpoint(*active_syscall);
-    return result;
-}
-int Wait_queue::wait(Thread_state &thread, timespec const *deadline)
-{
-    Interruptible_wait entry{thread, *this};
-    sleeping.push_back(&entry);
-    int result = deadline ? pthread_cond_timedwait(&changed, &runtime_mutex, deadline)
-                          : pthread_cond_wait(&changed, &runtime_mutex);
-    sleeping.erase(std::find(sleeping.begin(), sleeping.end(), &entry));
-    control_checkpoint(thread);
-    return result;
-}
-
-void runtime_notify()
-{
-    pthread_cond_broadcast(&runtime_changed);
-    for (auto entry : sleeping) {
-        auto &thread = entry->thread;
-        if (thread.process->group_exiting || thread.process->stopped || signal_ready(thread))
-            entry->queue.notify();
-    }
-    notify_shared_futex_interrupts();
-}
-
 namespace {
 constexpr unsigned Signal_child = 17;
 constexpr unsigned Signal_continue = 18;
@@ -186,7 +78,7 @@ void adopt(std::shared_ptr<Child_task> const &child)
                               l4_umword_t(child->clone_child) | (l4_umword_t(child->exited) << 1)};
         send_up(Adopt_protocol, words, 4);
     }
-    runtime_notify();
+    notify_control_change();
 }
 
 void forwarded_exit(uint32_t pid, int status, int signal)
@@ -345,10 +237,10 @@ Notification_effects handle_notification(l4_msgtag_t tag, l4_umword_t label,
 
 void *receive_exits(void *)
 {
-    runtime_lock();
+    lock_state();
     receiver_cap = L4::Cap<L4::Thread>(pthread_l4_cap(pthread_self()));
-    runtime_notify();
-    runtime_unlock();
+    notify_control_change();
+    unlock_state();
     for (;;) {
         l4_umword_t label = 0;
         auto tag = l4_ipc_wait(l4_utcb(), &label,
@@ -356,13 +248,13 @@ void *receive_exits(void *)
         // mutex取得もnative IPCを使う。受信直後に退避しないと、競合時だけ終了status等が壊れる。
         l4_umword_t incoming[L4_UTCB_GENERIC_DATA_SIZE];
         std::memcpy(incoming, l4_utcb_mr()->mr, sizeof(incoming));
-        runtime_lock();
+        lock_state();
         if (receiver_stopping) {
-            runtime_unlock();
+            unlock_state();
             return nullptr;
         }
         if (l4_msgtag_has_error(tag)) {
-            runtime_unlock();
+            unlock_state();
             continue;
         }
 
@@ -381,25 +273,10 @@ void *receive_exits(void *)
             watched.erase(std::remove_if(watched.begin(), watched.end(),
                 [&](auto const &record) { return record.child == match.child; }), watched.end());
         }
-        runtime_notify();
-        runtime_unlock();
+        notify_control_change();
+        unlock_state();
     }
 }
-}
-
-long create_native_thread(pthread_t *id, void *(*entry)(void *), void *argument, uint32_t guest_tid)
-{
-    pthread_attr_t attributes;
-    pthread_attr_init(&attributes);
-    pthread_attr_setstacksize(&attributes, 65536);
-    if (guest_tid && guest_cpus)
-        attributes.affinity = guest_affinity(guest_tid);
-    int error = pthread_create(id, &attributes, entry, argument);
-    // libpthreadはaffinityだけを受け取るため、生成後に同じ配置で時間枠を指定する。
-    if (!error && guest_tid && guest_cpus)
-        set_guest_quantum(*id, attributes.affinity);
-    pthread_attr_destroy(&attributes);
-    return error ? -error : 0;
 }
 
 void register_thread(Thread_state &thread)
@@ -411,7 +288,7 @@ void register_thread(Thread_state &thread)
         threads.push_back(&thread);
         ++thread.process->address_space->execution_threads;
     }
-    thread.refresh_getpid_cache();
+    thread.refresh_id_cache();
     register_control_process(thread.process);
     if (thread.process->family)
         start_control();
@@ -424,6 +301,9 @@ void publish_file_faults(Thread_state &thread)
     if ((!native && !thread.process->fork_child) || (native && !native->fork_child))
         return;
     auto &space = *thread.process->address_space;
+    if (!space.file_faults_dirty)
+        return;
+    space.file_faults_dirty = false;
     std::vector<File_fault_range> ranges;
     for (auto const &span : space.mappings.spans)
         if (span.backing->file && span.flags && span.mapped_size() < span.size)
@@ -469,6 +349,10 @@ long ensure_family(Process_state &process)
         new (&family->control()) Family_control{};
         auto &record = family->control().processes[0];
         record.pid = process.pid;
+        record.uid = process.identity.uid;
+        record.gid = process.identity.gid;
+        if (!process.threads.empty())
+            record.comm = process.threads.front()->comm;
         record.parent = process.parent_pid;
         record.group = process.pid;
         // 外部から指定された親のセッション内に独立したgroupを作る。
@@ -511,7 +395,7 @@ L4::Cap<L4::Thread> child_receiver()
         receiver_started = true;
     }
     while (!receiver_cap.is_valid())
-        runtime_wait();
+        wait_state_change();
     return receiver_cap;
 }
 
@@ -538,10 +422,7 @@ void process_exited(Thread_state &thread)
     process.exited = true;
     record_exit(process);
     release_vfork(process);
-    if (process.family) {
-        auto bits = reinterpret_cast<uint32_t *>(process.family->ids.data) + 1;
-        __atomic_fetch_or(bits + process.pid / 32, uint32_t(1) << (process.pid % 32), __ATOMIC_RELEASE);
-    }
+    if (process.family) process.family->retire_id(process.pid);
     // Linuxの親は既に終了した。native backendだけ残し、子の親子関係はPID 1へ移す。
     auto children = std::move(process.children);
     for (auto const &child : children)
@@ -574,7 +455,7 @@ void release_vfork(Process_state &process)
 void drain_native_children()
 {
     while (!watched.empty())
-        runtime_wait();
+        wait_state_change();
 }
 
 void child_exited(Process_state &parent, Child_task &child, int status, int signal)
@@ -582,6 +463,7 @@ void child_exited(Process_state &parent, Child_task &child, int status, int sign
     child.status = status;
     child.termination_signal = signal;
     child.exited = true;
+    parent.child_events.notify();
     if (parent.family) {
         Family_lock lock(*parent.family);
         if (auto record = find_record(lock.get(), child.pid)) {
@@ -609,8 +491,8 @@ void child_exited(Process_state &parent, Child_task &child, int status, int sign
     }
     // 受信Threadからの通知でも、getpidだけを繰り返す親に次の安全点を作る。
     for (auto thread : parent.threads)
-        thread->refresh_getpid_cache();
-    runtime_notify();
+        thread->refresh_id_cache();
+    notify_control_change();
 }
 
 namespace {
@@ -690,6 +572,9 @@ long collect_child(Thread_state &thread, int32_t wanted, uint64_t options,
             bool exited = child->exited && (!info || (options & Wait_exited));
             if (!exited && !stop && !continued)
                 continue;
+            // 同じVMの兄弟はwait中に出力先を解除できる。回収を確定する直前に再検査する。
+            if (output && !space.writable(output, info ? sizeof(Child_info) : sizeof(int)))
+                return -EFAULT;
             if (output) {
                 if (info) {
                     Child_info result = wait_info(*child, record, exited, stop);
@@ -704,6 +589,7 @@ long collect_child(Thread_state &thread, int32_t wanted, uint64_t options,
                 if (exited) {
                     reap_process_record(process, child->pid);
                     process.children.erase(i);
+                    process.child_events.notify();
                 } else if (stop) {
                     child->seen_stops = record.stops;
                 } else {
@@ -717,14 +603,15 @@ long collect_child(Thread_state &thread, int32_t wanted, uint64_t options,
         if (options & Wait_no_hang) {
             if (info && output) {
                 Child_info empty{};
-                std::memcpy(reinterpret_cast<void *>(output), &empty, sizeof(empty));
+                if (!Guest_access(space).store(output, empty))
+                    return -EFAULT;
             }
             return 0;
         }
-        if (!thread.exited && (process.group_exiting || signal_ready(thread)))
+        if (!thread.exited() && (process.group_exiting || signal_ready(thread)))
             return -EINTR;
         // どのnative Threadからでも同じzombie表を待てる。IPC受信先とLinux親を同一視しない。
-        runtime_wait();
+        process.child_events.wait(thread);
     }
 }
 }
@@ -757,10 +644,10 @@ long wait_child_id(Thread_state &thread, Registers const &r)
 
 void finish_receiver()
 {
-    runtime_lock();
+    lock_state();
     bool started = receiver_started;
     receiver_stopping = true;
-    runtime_unlock();
+    unlock_state();
     if (started)
         pthread_join(receiver_id, nullptr);
 }

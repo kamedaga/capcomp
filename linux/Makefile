@@ -13,7 +13,7 @@ SRC_CC = extension.cc device.cc fd_table.cc main.cc ibtpoline.cc state.cc memory
          syscalls/terminal.cc syscalls/mmap.cc syscalls/memfd.cc syscalls/tls.cc \
          syscalls/futex.cc syscalls/threads.cc syscalls/signals.cc \
          syscalls/fork.cc syscalls/fork_memory.cc syscalls/fork_files.cc \
-         syscalls/exec.cc syscalls/lifecycle.cc syscalls/wait.cc syscalls/evdev.cc \
+         syscalls/exec.cc syscalls/execution.cc syscalls/lifecycle.cc syscalls/wait.cc syscalls/evdev.cc \
          syscalls/readiness.cc syscalls/epoll.cc syscalls/eventfd.cc syscalls/timerfd.cc \
          syscalls/pipe.cc syscalls/socket.cc syscalls/socket_namespace.cc syscalls/fd_transfer.cc
 SRC_C = elf_image.c scan.c Decoder.c DecoderData.c SharedData.c Register.c
@@ -30,4 +30,7 @@ DEFINES += -DZYDIS_STATIC_BUILD -DZYAN_STATIC_BUILD -DZYDIS_MINIMAL_MODE \
 CXXFLAGS += -ftls-model=initial-exec -std=c++17 -Wall -Wextra -Werror -mgeneral-regs-only \
             -mno-red-zone -fno-exceptions -fno-rtti -fno-stack-protector -fcf-protection=none
 CFLAGS += -ffile-prefix-map=$(ZYDIS_DIR)=zydis -mno-red-zone -fno-stack-protector -fcf-protection=none
+ifeq ($(CAPCOMP_VM_PROFILE),1)
+CXXFLAGS += -DCAPCOMP_VM_PROFILE
+endif
 include $(L4DIR)/mk/lib.mk

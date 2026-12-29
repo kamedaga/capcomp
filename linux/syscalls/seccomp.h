@@ -6,7 +6,7 @@ namespace Capcomp {
 struct Thread_state;
 struct Registers;
 
-// ここで扱うフィルタはarchとsyscall番号だけで判定するclassic BPF。
+// ここで扱うフィルタはarch、syscall番号と引数で判定するclassic BPF。
 struct Filter_instruction {
     uint16_t code;
     uint8_t yes, no;
@@ -15,5 +15,5 @@ struct Filter_instruction {
 constexpr unsigned Max_filter_instructions = 4096;
 using Syscall_filter = std::vector<Filter_instruction>;
 long install_filter(Thread_state &thread, Registers const &r);
-bool permits(Syscall_filter const &filter, uint32_t number);
+bool permits(Syscall_filter const &filter, Registers const &r);
 }

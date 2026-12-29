@@ -119,6 +119,33 @@ long validate_images(Exec_image &next, File_object const &executable, Fs_context
     return 0;
 }
 
+long prepare_image(Exec_image &next, File_object const &executable, File_object const *interpreter,
+                   Guest_identity const &identity, std::vector<std::string> &arguments,
+                   std::vector<std::string> const &environment)
+{
+    auto &main = next.space->main_elf;
+    long error = 0;
+    if (main.image.header.e_type == ET_EXEC)
+        error = stage_elf(next, main, executable);
+    if (error >= 0 && interpreter)
+        error = stage_elf(next, next.space->interpreter, *interpreter);
+    if (error >= 0 && main.image.header.e_type == ET_DYN)
+        error = stage_elf(next, main, executable);
+    if (error < 0)
+        return error;
+    std::vector<char *> pointers;
+    for (auto &value : arguments)
+        pointers.push_back(value.data());
+    long stack = prepare_stack(*next.space, identity, pointers.size(), pointers.data(), environment, false);
+    if (stack < 0)
+        return linux_error(stack);
+    error = prepare_trampoline(*next.space, false);
+    if (error < 0)
+        return linux_error(error);
+    next.stack = stack;
+    return 0;
+}
+
 void commit_mappings(Exec_image &next, Address_space &space)
 {
     auto areas = std::move(space.elf_areas);
@@ -128,7 +155,7 @@ void commit_mappings(Exec_image &next, Address_space &space)
     std::sort(next.mappings.begin(), next.mappings.end(),
               [](auto const &a, auto const &b) { return a.address < b.address; });
     for (auto &mapping : next.mappings) {
-        if (attach_mapping(mapping) < 0)
+        if (attach_mapping(space, mapping) < 0)
             fail("Cannot commit exec mappings");
         space.mappings.spans.push_back(std::move(mapping));
     }
@@ -144,8 +171,8 @@ void commit_mappings(Exec_image &next, Address_space &space)
 long exec_process(Thread_state &thread, Registers const &r)
 {
     auto &space = *thread.process->address_space;
-    // 別の実行threadが旧imageへ戻る状態でのexecは、停止・回収を実装するまで受理しない。
-    if (space.execution_threads != 1)
+    // CLONE_VMで別のProcessと共有していると、同一Task内で旧番地を再利用できない。
+    if (!thread.process->address_space.unique())
         return -EOPNOTSUPP;
     auto next = std::make_shared<Exec_image>();
     next->space->memory = space.memory;
@@ -163,7 +190,6 @@ long exec_process(Thread_state &thread, Registers const &r)
         return error;
     if (!space.memory.is_valid())
         return -EACCES;
-    auto &main = next->space->main_elf;
     std::shared_ptr<File_object> interpreter;
     error = validate_images(*next, *executable, *thread.filesystem, interpreter);
     if (error < 0)
@@ -177,24 +203,24 @@ long exec_process(Thread_state &thread, Registers const &r)
         return error;
     if (arguments.empty())
         arguments.emplace_back("");
-    if (main.image.header.e_type == ET_EXEC)
-        error = stage_elf(*next, main, *executable);
-    if (error >= 0 && interpreter)
-        error = stage_elf(*next, next->space->interpreter, *interpreter);
-    if (error >= 0 && main.image.header.e_type == ET_DYN)
-        error = stage_elf(*next, main, *executable);
+    // 名前解決と引数コピーは旧imageの下で完了。未公開のELFとstackだけをロック外で構築する。
+    auto identity = thread.process->identity;
+    {
+        State_release unlock;
+        error = prepare_image(*next, *executable, interpreter.get(), identity, arguments, environment);
+    }
     if (error < 0)
         return error;
-    std::vector<char *> pointers;
-    for (auto &value : arguments)
-        pointers.push_back(value.data());
-    long stack = prepare_stack(*next->space, thread.process->identity, pointers.size(), pointers.data(), environment, false);
-    if (stack < 0)
-        return linux_error(stack);
-    error = prepare_trampoline(*next->space, false);
-    if (error < 0)
-        return linux_error(error);
-    next->stack = stack;
+    control_checkpoint(thread);
+    if (thread.process->group_exiting)
+        return -EINTR;
+    if (!thread.process->address_space.unique())
+        return -EOPNOTSUPP;
+    auto const &current = thread.process->identity;
+    if (identity.uid.real != current.uid.real || identity.uid.effective != current.uid.effective
+        || identity.gid.real != current.gid.real || identity.gid.effective != current.gid.effective)
+        return -EAGAIN;
+    retire_exec_peers(thread);
     // 検査・実体の確保・書換えが完了してから、native stack上でのcommitを要求する。
     thread.next_image = std::move(next);
     std::printf("[capcomp-exec] pid=%u path=%s prepared=yes\n", thread.process->pid, path.c_str());
@@ -204,7 +230,7 @@ long exec_process(Thread_state &thread, Registers const &r)
 int run_exec_images(Thread_state &thread)
 {
     while (thread.next_image) {
-        runtime_lock();
+        lock_state();
         auto next = std::move(thread.next_image);
         // 今実行中のshim入口stackを上書きしない。capcomp_finishでnative mainへ戻ってから交換する。
         thread.process->address_space.reset();
@@ -215,6 +241,7 @@ int run_exec_images(Thread_state &thread)
         if (!thread.files.unique())
             thread.files = std::make_shared<Fd_table>(*thread.files);
         thread.process->files = thread.files;
+        thread.process->filesystem = thread.filesystem;
         record_exec(*thread.process);
         thread.process->identity.keep_caps = false;
         thread.files->close_on_exec();
@@ -223,6 +250,8 @@ int run_exec_images(Thread_state &thread)
             if (action.handler > 1)
                 action = {};
         thread.signal_frames.clear();
+        thread.restore_signal_mask = false;
+        thread.retiring_stack.reset();
         thread.signal_stack = 0;
         thread.signal_stack_size = 0;
         thread.clear_child_tid = 0;
@@ -231,10 +260,12 @@ int run_exec_images(Thread_state &thread)
         space.execution_threads = 1;
         publish_file_faults(thread);
         release_vfork(*thread.process);
-        runtime_unlock();
         bind_execution(thread.execution);
+        thread.phase = Thread_phase::Guest;
+        thread.refresh_id_cache();
+        unlock_state();
         capcomp_enter(&thread.execution, space.entry(), next->stack);
-        unbind_execution();
+        unbind_execution(thread.execution);
     }
     return thread.process->exit_status;
 }

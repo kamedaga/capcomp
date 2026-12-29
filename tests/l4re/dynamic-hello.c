@@ -74,6 +74,88 @@ static uintptr_t check_auxv(void)
     return bias;
 }
 
+// ライブラリの先頭を飛ばして写像し、close後に末尾から初めて参照する。
+static void check_file_faults(void)
+{
+    enum { Page = 4096, Limit = 512 * 1024 };
+    int fd = open("/lib/libc.so", O_RDONLY);
+    struct stat st;
+    require(fd >= 0 && !fstat(fd, &st) && st.st_size > 2 * Page, "open ROM for demand paging");
+    size_t len = st.st_size - Page < Limit ? (size_t)st.st_size - Page : Limit;
+    unsigned char first, last;
+    require(pread(fd, &first, 1, Page) == 1 && pread(fd, &last, 1, Page + len - 1) == 1,
+            "read reference bytes");
+    unsigned char *shared = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, Page);
+    unsigned char *copy = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, Page);
+    require(shared != MAP_FAILED && copy != MAP_FAILED && !close(fd), "map offset and close");
+    size_t tail = (len - 1) & ~(size_t)(Page - 1);
+    require(!mprotect(copy + tail, Page, PROT_READ | PROT_WRITE), "split before first write");
+    copy[len - 1] = last ^ 1;
+    require(shared[len - 1] == last && copy[len - 1] != last, "private first write after close");
+    require(copy[0] == first && shared[0] == first, "first read of unchanged prefix");
+    require(!munmap(shared, len) && !munmap(copy, len), "unmap split file");
+}
+
+// 同じROMを直接RWで開く場合と、後でRからRWへ変更する場合を比較する。
+static void check_file_cow(void)
+{
+    enum { Page = 4096 };
+    int fd = open("/lib/libc.so", O_RDONLY);
+    struct stat st;
+    require(fd >= 0 && !fstat(fd, &st) && st.st_size > 2 * Page, "stat private file");
+    size_t len = st.st_size - Page;
+    unsigned char *direct = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, Page);
+    unsigned char *later = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, Page);
+    unsigned char first, last;
+    require(direct != MAP_FAILED && later != MAP_FAILED
+            && pread(fd, &first, 1, Page) == 1 && pread(fd, &last, 1, st.st_size - 1) == 1,
+            "map private file twice");
+    require(!mprotect(later, len, PROT_READ | PROT_WRITE), "make private ROM writable");
+    require(direct[len - 1] == last && later[len - 1] == last, "retain partial last page");
+    if (len % Page)
+        require(!direct[len] && !later[len], "zero file tail");
+    direct[0] = first ^ 1;
+    later[len - 1] = last ^ 1;
+    require(later[0] == first && direct[len - 1] == last, "independent private views");
+    unsigned char original;
+    require(pread(fd, &original, 1, Page) == 1 && original == first
+            && pread(fd, &original, 1, st.st_size - 1) == 1 && original == last
+            && !close(fd), "private writes leave file intact");
+    pid_t pid = fork();
+    require(pid >= 0, "fork private file");
+    if (!pid) {
+        require(direct[0] == (first ^ 1) && later[len - 1] == (last ^ 1), "inherit private writes");
+        direct[0] = first;
+        later[0] = first ^ 2;
+        require(direct[0] != later[0], "child copies remain independent");
+        _exit(0);
+    }
+    int status;
+    require(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status)
+            && direct[0] == (first ^ 1) && later[0] == first, "child writes stay private");
+    require(!munmap(direct, len) && !munmap(later, len), "release private files");
+    puts("PASS: Private ROM mappings, protection changes, file tail and fork.");
+}
+
+// 別の割当てを残して同じslabの空き区間を使い直す。小さい割当てと
+// 疎なDataspaceの両方で、前の内容が匿名写像に残らないことを確認する。
+static void check_anonymous_reuse(size_t size)
+{
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    unsigned char *keep = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+    require(keep != MAP_FAILED, "allocate adjacent mapping");
+    keep[size - 1] = 0x5a;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        unsigned char *p = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+        require(p != MAP_FAILED, "allocate anonymous pages");
+        for (size_t i = 0; i < size; ++i)
+            require(p[i] == 0, "anonymous pages start clear");
+        memset(p, 0xa5, size);
+        require(!munmap(p, size) && keep[size - 1] == 0x5a, "preserve adjacent mapping");
+    }
+    require(!munmap(keep, size), "release adjacent mapping");
+}
+
 static void check_image_reservations(uintptr_t main_bias)
 {
     size_t size = 32 * 1024;
@@ -193,6 +275,24 @@ static void check_packet_pairs(void)
         require(read(pair[1], &byte, 1) == 1 && byte == 'd', "preserve packet boundary");
         require(send(pair[0], "", 0, 0) == 0 && recv(pair[1], &byte, 1, 0) == 0, "zero-length packet");
         require(recv(pair[1], &byte, 1, 0) == -1 && errno == EAGAIN, "empty packet queue");
+
+        int value = 1;
+        socklen_t length = sizeof(value);
+        require(!setsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &value, length), "enable packet credentials");
+        require(!getsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &value, &length) && !value, "peer option unchanged");
+        require(!getsockopt(pair[1], SOL_SOCKET, SO_PASSCRED, &value, &length) && value, "read packet option");
+        require(write(pair[0], "C", 1) == 1, "send credential packet");
+        struct ucred sender;
+        union { struct cmsghdr align; char data[CMSG_SPACE(sizeof(sender))]; } control = {0};
+        struct iovec vector = {&byte, 1};
+        struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+                                 .msg_control = control.data, .msg_controllen = sizeof(control.data)};
+        require(recvmsg(pair[1], &message, 0) == 1 && byte == 'C', "receive credential packet");
+        struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+        require(header && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_CREDENTIALS
+                && header->cmsg_len == CMSG_LEN(sizeof(sender)), "credential header");
+        memcpy(&sender, CMSG_DATA(header), sizeof(sender));
+        require(sender.pid == getpid() && sender.uid == getuid() && sender.gid == getgid(), "packet sender");
         require(close(pair[0]) == 0 && close(pair[1]) == 0, "close packet pair");
     }
 }
@@ -257,6 +357,19 @@ static void check_named_sockets(int sync, int server, int file)
     }
 }
 
+enum { Memfd_length = 3 * 4096 + 1 };
+
+static void check_memfd_length(int fd)
+{
+    struct stat status;
+    char byte;
+    require(fstat(fd, &status) == 0 && status.st_size == Memfd_length
+            && lseek(fd, 0, SEEK_END) == Memfd_length
+            && pread(fd, &byte, 1, Memfd_length) == 0, "memfd capacity is not file length");
+    require(pread(fd, &byte, 1, Memfd_length - 1) == 1 && byte == 'T',
+            "memfd retained last byte");
+}
+
 static int make_memfd(void)
 {
     int fd = syscall(SYS_memfd_create, "capcomp-shared", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -268,9 +381,21 @@ static int make_memfd(void)
     struct stat status;
     require(pread(fd, &byte, 1, 4096) == 1 && byte == 0
             && fstat(fd, &status) == 0 && status.st_size == 8192, "memfd zero growth and size");
+    // Grow one page at a time, leaving spare storage beyond the last visible page.
+    require(pwrite(fd, "A", 1, 8192) == 1 && pwrite(fd, "TX", 2, Memfd_length - 1) == 2,
+            "memfd incremental growth");
+    require(ftruncate(fd, Memfd_length) == 0 && pwrite(fd, "B", 1, 4 * 4096) == 1
+            && pread(fd, &byte, 1, Memfd_length) == 1 && byte == 0
+            && pread(fd, &byte, 1, 4 * 4096 - 1) == 1 && byte == 0,
+            "memfd zeroed gap after truncate");
+    require(ftruncate(fd, 8193) == 0 && pwrite(fd, "T", 1, Memfd_length - 1) == 1
+            && pread(fd, &byte, 1, 8192) == 1 && byte == 'A',
+            "memfd preserved prefix after shrink and sparse growth");
+    check_memfd_length(fd);
     require(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) == 0
             && fcntl(fd, F_GET_SEALS) == (F_SEAL_SHRINK | F_SEAL_GROW), "memfd seals");
     require(ftruncate(fd, 4096) == -1 && errno == EPERM, "memfd shrink seal");
+    require(pwrite(fd, "Y", 1, Memfd_length) == -1 && errno == EPERM, "memfd growth seal inside capacity");
     return fd;
 }
 
@@ -360,6 +485,8 @@ int main(int argc, char **argv)
         require(getresuid(&r, &e, &s) == 0 && r == real && e == effective && s == saved,
                 "failed setresuid preserves all IDs");
         check_image_reservations(main_bias);
+        check_file_faults();
+        check_file_cow();
         require(open("/rom/capcomp-runtime", O_RDONLY) == -1 && errno == ENOENT, "no startup ROM fallback");
         require(open("/lib/../rom/capcomp-runtime", O_RDONLY) == -1 && errno == EACCES, "parent traversal rejected");
         int fd = openat(-1, "//lib/./libcapcomp-example.so", O_RDONLY);
@@ -371,6 +498,8 @@ int main(int argc, char **argv)
         require(mprotect(mapped, 4096, PROT_READ | PROT_WRITE) == -1 && errno == EACCES, "shared ROM stays read-only");
         require(close(fd) == 0 && !memcmp(mapped, ELFMAG, 4) && munmap(mapped, 4096) == 0, "file mapping survives close");
     }
+    check_anonymous_reuse(16 * 1024);
+    check_anonymous_reuse(132 * 1024);
     // 物理quotaを超える仮想予約をforkで引き継ぎ、必要になったページだけを確保する。
     size_t large_size = 8ULL * 1024 * 1024 * 1024;
     unsigned char *large = mmap(NULL, large_size, PROT_NONE,
@@ -421,6 +550,7 @@ int main(int argc, char **argv)
     if (!child) {
         if (!native)
             require(prctl(PR_GET_SECCOMP, 0L, 0L, 0L, 0L) == 2, "child retained filter");
+        check_memfd_length(inherited_memfd);
         uint32_t *new_mapping = map_memfd(inherited_memfd, MAP_SHARED);
         require(close(inherited_memfd) == 0, "child memfd close");
         new_mapping[1] = 73;
@@ -457,6 +587,7 @@ int main(int argc, char **argv)
         require(read(fd, &byte, 1) == 1 && byte == 'E', "received file data and position");
         send_descriptor(sockets[1], fd);
         int transferred = receive_descriptor(sockets[1]);
+        check_memfd_length(transferred);
         uint32_t *received = map_memfd(transferred, MAP_SHARED);
         require(close(transferred) == 0, "close received memfd");
         received[1] = 97;

@@ -26,6 +26,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace Capcomp {
 namespace {
@@ -34,8 +36,8 @@ long archive_file(std::string const &name, File_object &file);
 // native muslのO_ACCMODEにはO_SEARCHも含まれ、LinuxのO_PATHを誤って拒否する。
 constexpr uint64_t Linux_access_mode = 3;
 constexpr uint64_t Linux_o_largefile = 0100000;
-// 配布版Settings.apkは展開後に約77 MiBある。ELFロードとは別に通常ファイルの上限を設ける。
-constexpr size_t Max_file_bytes = 128 * 1024 * 1024;
+// 大きな共有ライブラリを含むアーカイブも mmap する。ELF ロードとは別に通常ファイルの上限を設ける。
+constexpr size_t Max_file_bytes = 512 * 1024 * 1024;
 constexpr size_t Max_io_vectors = 1024;
 constexpr uint64_t Fcntl = 72;
 constexpr uint64_t Dup2 = 33;
@@ -70,9 +72,7 @@ long read_at(Thread_state &thread, File_description const &description, uint64_t
     size_t size = file.size - offset;
     if (size > count)
         size = count;
-    if (!space.writable(buffer, size))
-        return -EFAULT;
-    std::memcpy(reinterpret_cast<void *>(buffer), file.data + offset, size);
+    if (!Guest_access(space).copy_out(buffer, file.data + offset, size)) return -EFAULT;
     return static_cast<long>(size);
 }
 
@@ -81,10 +81,10 @@ long read_at(Thread_state &thread, File_description const &description, uint64_t
 long guest_path(Address_space const &space, uint64_t address, char (&path)[256], bool allow_empty)
 {
     // open/stat/accessのどの経路でも、NUL終端までをゲストの有効範囲内で読む。
+    Guest_access access(space);
     for (size_t i = 0; i < sizeof(path); ++i) {
-        if (address > UINT64_MAX - i || !space.readable(address + i, 1))
+        if (address > UINT64_MAX - i || !access.load(address + i, path[i]))
             return -EFAULT;
-        path[i] = *reinterpret_cast<char const *>(address + i);
         if (!path[i])
             return i || allow_empty ? 0 : -ENOENT;
     }
@@ -281,13 +281,10 @@ long path_stat(Thread_state &thread, uint64_t address, Linux_stat &stat, bool no
 
 long write_stat(Address_space &space, uint64_t address, Linux_stat &stat)
 {
-    if (!space.writable(address, sizeof(stat)))
-        return -EFAULT;
     // Dataspaceには所有者・時刻がない。0は仮想メタデータであり、権限判定には使わない。
     stat.links = 1;
     stat.block_size = Page_size;
-    std::memcpy(reinterpret_cast<void *>(address), &stat, sizeof(stat));
-    return 0;
+    return Guest_access(space).store(address, stat) ? 0 : -EFAULT;
 }
 
 long read_console(Thread_state &thread, File_description &description, Registers const &r)
@@ -304,11 +301,16 @@ long read_console(Thread_state &thread, File_description &description, Registers
     unsigned size = std::min<uint64_t>(r.rdx, L4_VCON_READ_SIZE);
     for (;;) {
         // Moeの診断Logや起動ROMへ代替しない。Vconのread権限はkernelも検査する。
-        int count = l4_vcon_read(console.cap(), reinterpret_cast<char *>(r.rsi), size);
+        char data[L4_VCON_READ_SIZE];
+        int count = l4_vcon_read(console.cap(), data, size);
         if (count < 0)
             return count == -L4_EPERM ? -EACCES : -EIO;
-        if (count)
-            return std::min<unsigned>(count, size);
+        if (count) {
+            auto bytes = std::min<unsigned>(count, size);
+            if (!Guest_access(*thread.process->address_space).copy_out(r.rsi, data, bytes))
+                return -EFAULT;
+            return bytes;
+        }
         if (thread.process->group_exiting || signal_ready(thread))
             return -EINTR;
         if (__atomic_load_n(&description.status_flags(), __ATOMIC_RELAXED) & O_NONBLOCK)
@@ -320,7 +322,7 @@ long read_console(Thread_state &thread, File_description &description, Registers
             ++deadline.tv_sec;
             deadline.tv_nsec -= 1000000000;
         }
-        runtime_wait_until(deadline);
+        wait_state_change_until(deadline);
     }
 }
 
@@ -341,12 +343,14 @@ std::shared_ptr<File_object> File_namespace::cached(std::string const &name) con
 
 void File_namespace::remember(std::string const &name, std::shared_ptr<File_object> const &file)
 {
-    if (!immutable || file->size > Cache_bytes)
+    if (!immutable)
         return;
     auto mapped_size = [](File_object const &object) {
         return (object.size + Page_size - 1) & ~(Page_size - 1);
     };
     size_t size = mapped_size(*file);
+    if (size > cache_bytes)
+        return;
     // 単純なFIFOで上限を守る。追い出しても、開いているfdの参照と位置は残る。
     size_t slot = _next;
     do {
@@ -355,7 +359,7 @@ void File_namespace::remember(std::string const &name, std::shared_ptr<File_obje
             _cached_bytes -= mapped_size(*entry.file);
         entry = {};
         _next = (_next + 1) % Cache_entries;
-    } while (_cached_bytes > Cache_bytes - size);
+    } while (_cached_bytes > cache_bytes - size);
     _cache[slot] = {name, file};
     _cached_bytes += size;
     // 容量回収が一周した場合も、入れた直後の項目を次の追い出し対象にしない。
@@ -411,9 +415,7 @@ long read_link(Thread_state &thread, Registers const &r)
     // readlinkは切り詰め時も末尾にNULを付けない。
     size_t size = std::min<size_t>(capacity, target.size());
     auto buffer = at ? r.rdx : r.rsi;
-    if (!space.writable(buffer, size))
-        return -EFAULT;
-    std::memcpy(reinterpret_cast<void *>(buffer), target.data(), size);
+    if (!Guest_access(space).copy_out(buffer, target.data(), size)) return -EFAULT;
     return size;
 }
 
@@ -447,8 +449,7 @@ long file_xattr(Thread_state &thread, Registers const &r)
         auto &value = it->second;
         if (!r.r10 || value.empty()) return value.size();
         if (r.r10 < value.size()) return -ERANGE;
-        if (!space.writable(r.rdx, value.size())) return -EFAULT;
-        std::memcpy(reinterpret_cast<void *>(r.rdx), value.data(), value.size());
+        if (!Guest_access(space).copy_out(r.rdx, value.data(), value.size())) return -EFAULT;
         return value.size();
     }
     bool acl = !std::strcmp(name, "system.posix_acl_default");
@@ -552,8 +553,6 @@ long read_directory(Thread_state &thread, Registers const &r)
         size_t size = (offsetof(Entry, name) + name.size() + 8) & ~size_t(7);
         if (r.rdx - used < size)
             return used ? long(used) : -EINVAL;
-        if (!thread.process->address_space->writable(r.rsi + used, size))
-            return -EFAULT;
         uint8_t type = directory ? 4 : file->object->entry_type;
         auto ram = thread.filesystem->ram;
         if (ram && !ram->links.empty() && !file->object->path.empty()
@@ -561,7 +560,8 @@ long read_directory(Thread_state &thread, Registers const &r)
             type = 10; // DT_LNK
         Entry entry{file->position() + 1, file->position() + 1, uint16_t(size), type, {}};
         std::memcpy(entry.name, name.data(), name.size());
-        std::memcpy(reinterpret_cast<void *>(r.rsi + used), &entry, size);
+        if (!Guest_access(*thread.process->address_space).copy_out(r.rsi + used, &entry, size))
+            return -EFAULT;
         ++file->position();
         used += size;
     }
@@ -572,13 +572,13 @@ long prepare_open(Thread_state &thread, Registers &args, std::string &name)
 {
     // openをopenatと同じ引数配置に揃え、ゲストのパスを一度だけ読む。
     if (args.rax == 2) {
-        ++thread.process->counters.legacy_opens;
+        ++thread.counters.legacy_opens;
         args.r10 = args.rdx;
         args.rdx = args.rsi;
         args.rsi = args.rdi;
         args.rdi = AT_FDCWD;
     } else {
-        ++thread.process->counters.opens;
+        ++thread.counters.opens;
     }
     return path_at(thread, int32_t(args.rdi), args.rsi, name, !(args.rdx & O_NOFOLLOW));
 }
@@ -603,12 +603,14 @@ long open_path(Thread_state &thread, Registers const &r, std::string name)
         return open_drm(thread, name, r.rdx);
     // 別プロセスのTIDは検索対象に含めない。
     uint32_t slack = 0;
-    if (name.compare(0, 5, "proc/") == 0 && name.find("/timerslack_ns") != name.npos)
+    if (name.compare(0, 5, "proc/") == 0 && name.find("/timerslack_ns") != name.npos) {
+        Process_guard guard;
         for (auto t : thread.process->threads)
-            if (!t->exited && name == "proc/" + std::to_string(t->tid) + "/timerslack_ns") {
+            if (!t->exited() && name == "proc/" + std::to_string(t->tid) + "/timerslack_ns") {
                 slack = t->tid;
                 break;
             }
+    }
     if (name == "dev/null" || slack) {
         if (r.rdx & O_DIRECTORY)
             return -ENOTDIR;
@@ -621,7 +623,8 @@ long open_path(Thread_state &thread, Registers const &r, std::string name)
         return files.install(std::move(desc), r.rdx & O_CLOEXEC);
     }
     bool interfaces = name == "sys/class/net" && L4Re::Env::env()->get_cap<void>("linux_net_admin").is_valid();
-    if (interfaces || name == "proc/self/fd" || name == "proc/self/task") {
+    if (interfaces || name == "proc/self/fd" || name == "proc/self/task"
+        || name == "proc/" + std::to_string(thread.process->pid) + "/task") {
         if (!(r.rdx & O_DIRECTORY))
             return -EISDIR;
         int fd = files.find_free_fd();
@@ -640,7 +643,7 @@ long open_path(Thread_state &thread, Registers const &r, std::string name)
                     entries.push_back(std::to_string(i));
         } else {
             for (auto t : thread.process->threads)
-                entries.push_back(std::to_string(t->tid));
+                if (!t->exited()) entries.push_back(std::to_string(t->tid));
         }
         return fd;
     }
@@ -779,115 +782,165 @@ long archive_file(std::string const &name, File_object &file)
     auto archive = env->get_cap<L4Re::Dataspace>("linux_archive");
     if (!archive.is_valid())
         return -ENOENT;
+    struct Archive_entry {
+        size_t pos;
+        size_t size;
+        bool compressed;
+    };
     static L4Re::Rm::Unique_region<unsigned char *> region;
     static size_t bytes;
+    static bool indexed = false;
+    static bool index_ok = false;
+    static std::unordered_map<std::string, Archive_entry> entries;
+    static std::unordered_map<std::string, std::vector<std::string>> directories;
+    static std::unordered_set<std::string> dir_paths;
     if (!region.get()) {
         L4Re::Dataspace::Stats stats{};
-        if (archive->info(&stats) < 0 || stats.size > 512 * 1024 * 1024)
+        if (archive->info(&stats) < 0 || stats.size > 1024ULL * 1024 * 1024)
             return -EIO;
         bytes = stats.size;
-        if (env->rm()->attach(&region, bytes, L4Re::Rm::F::Search_addr | L4Re::Rm::F::R,
+        if (env->rm()->attach(&region, bytes, L4Re::Rm::F::Search_addr | L4Re::Rm::F::R | L4Re::Rm::F::No_eager_map,
                               L4::Ipc::make_cap(archive, L4_CAP_FPAGE_R)) < 0)
             return -ENOMEM;
     }
-    auto packed = name + ".z";
-    constexpr size_t Block = 512;
-    for (size_t pos = 0; pos + Block <= bytes;) {
-        auto header = reinterpret_cast<char const *>(region.get() + pos);
-        if (!header[0])
-            break;
-        if (std::memcmp(header + 257, "ustar", 6) || header[156] != '0')
-            return -EIO;
-        size_t size = 0;
-        for (unsigned i = 124; i < 135; ++i) {
-            if (header[i] < '0' || header[i] > '7')
-                return -EIO;
-            size = size * 8 + header[i] - '0';
-        }
-        pos += Block;
-        if (size > bytes - pos)
-            return -EIO;
-        // USTARでは100バイトを超えるパスの先頭部分がprefix欄に入る。
-        std::string_view path(header, strnlen(header, 100));
-        std::string full_path;
-        if (header[345]) {
-            full_path.assign(header + 345, strnlen(header + 345, 155));
-            full_path += '/';
-            full_path.append(path);
-            path = full_path;
-        }
-        // .romは名前の列挙専用。本体は公開Namespaceで見つかった場合だけ開ける。
-        bool rom = !size && path.size() > 4 && path.substr(path.size() - 4) == ".rom";
-        if (rom)
-            path.remove_suffix(4);
-        // 子のパスから親ディレクトリを復元する。
-        if (file.kind != File_object::Kind::Directory && path.size() > name.size()
-            && path[name.size()] == '/' && path.substr(0, name.size()) == name)
-            return -EISDIR;
-        if (file.kind == File_object::Kind::Directory) {
-            if (path.substr(0, name.size()) == name) {
-                auto leaf = path.substr(name.size());
-                if (leaf.size() > 2 && leaf.substr(leaf.size() - 2) == ".z")
-                    leaf.remove_suffix(2);
-                auto slash = leaf.find('/');
-                if (slash != leaf.npos)
-                    leaf = leaf.substr(0, slash + 1);
-                auto &entries = file.directory_entries;
-                if (!leaf.empty() && leaf != "." && leaf != ".."
-                    && std::find(entries.begin(), entries.end(), leaf) == entries.end())
-                    entries.emplace_back(leaf);
+    if (!indexed) {
+        indexed = true;
+        constexpr size_t Block = 512;
+        bool ok = true;
+        for (size_t pos = 0; pos + Block <= bytes;) {
+            auto header = reinterpret_cast<char const *>(region.get() + pos);
+            if (!header[0])
+                break;
+            if (std::memcmp(header + 257, "ustar", 6) || header[156] != '0') {
+                ok = false;
+                break;
+            }
+            size_t size = 0;
+            for (unsigned i = 124; i < 135; ++i) {
+                if (header[i] < '0' || header[i] > '7') {
+                    ok = false;
+                    break;
+                }
+                size = size * 8 + header[i] - '0';
+            }
+            if (!ok)
+                break;
+            pos += Block;
+            if (size > bytes - pos) {
+                ok = false;
+                break;
+            }
+            std::string_view raw_path(header, strnlen(header, 100));
+            std::string full_path;
+            if (header[345]) {
+                full_path.assign(header + 345, strnlen(header + 345, 155));
+                full_path += '/';
+                full_path.append(raw_path);
+                raw_path = full_path;
+            }
+            // ページ境界を調整する __pad/<番号> はディレクトリにも公開しない。
+            if (raw_path.substr(0, 6) == "__pad/" && raw_path.size() > 6
+                && raw_path.find_first_not_of("0123456789", 6) == raw_path.npos
+                && size < Page_size && (pos + size + Block) % Page_size == 0) {
+                pos += size;
+                continue;
+            }
+            bool rom = !size && raw_path.size() > 4 && raw_path.substr(raw_path.size() - 4) == ".rom";
+            if (rom)
+                raw_path.remove_suffix(4);
+            // ディレクトリ階層を事前に登録し、open/stat/getdents を O(1) 化する。
+            std::string_view logical = raw_path;
+            if (logical.size() > 2 && logical.substr(logical.size() - 2) == ".z")
+                logical.remove_suffix(2);
+            size_t slash = 0;
+            while ((slash = logical.find('/', slash)) != logical.npos) {
+                std::string dir(logical.substr(0, slash));
+                if (dir_paths.insert(dir).second) {
+                    // 親ディレクトリへの登録も行う。
+                    size_t parent_slash = dir.rfind('/');
+                    std::string parent_key = parent_slash == dir.npos ? std::string() : dir.substr(0, parent_slash + 1);
+                    std::string leaf = (parent_slash == dir.npos ? dir : dir.substr(parent_slash + 1)) + '/';
+                    auto &list = directories[parent_key];
+                    if (std::find(list.begin(), list.end(), leaf) == list.end())
+                        list.push_back(std::move(leaf));
+                }
+                ++slash;
+            }
+            {
+                size_t last = logical.rfind('/');
+                std::string parent_key = last == logical.npos ? std::string() : std::string(logical.substr(0, last + 1));
+                std::string_view leaf_view = last == logical.npos ? logical : logical.substr(last + 1);
+                if (!leaf_view.empty() && leaf_view != "." && leaf_view != "..") {
+                    auto &list = directories[parent_key];
+                    std::string leaf(leaf_view);
+                    if (std::find(list.begin(), list.end(), leaf) == list.end())
+                        list.push_back(std::move(leaf));
+                }
+            }
+            if (!rom) {
+                bool compressed = raw_path.size() > 2 && raw_path.substr(raw_path.size() - 2) == ".z";
+                std::string key(compressed ? raw_path.substr(0, raw_path.size() - 2) : raw_path);
+                entries.emplace(std::move(key), Archive_entry{pos, size, compressed});
             }
             pos += (size + Block - 1) & ~(Block - 1);
-            continue;
         }
-        if (rom)
-            continue;
-        bool compressed = path == packed;
-        if (compressed || path == name) {
-            auto memory = env->get_cap<L4Re::Mem_alloc>("linux_memory");
-            if (!memory.is_valid())
-                return -EACCES;
-            if (compressed) {
-                uint32_t length;
-                if (size <= sizeof(length))
-                    return -EIO;
-                auto src = region.get() + pos;
-                std::memcpy(&length, src, sizeof(length));
-                if (!length)
-                    return -EIO;
-                if (length > Max_file_bytes)
-                    return -EFBIG;
-                L4Re::Rm::Unique_region<unsigned char *> output;
-                unsigned align = file_alignment(length);
-                // 連続領域を確保できなくても、従来のページ単位の割当てで読めるようにする。
-                bool contiguous = align > L4_PAGESHIFT
-                    && memory->alloc(length, file.dataspace, L4Re::Mem_alloc::Continuous, align) >= 0;
-                if (!contiguous && memory->alloc(length, file.dataspace) < 0)
-                    return -ENOMEM;
-                using F = L4Re::Rm::F;
-                if (env->rm()->attach(&output, length, F::Search_addr | F::RW | F::No_eager_map,
-                                      L4::Ipc::make_cap(file.dataspace, L4_CAP_FPAGE_RW), 0, align) < 0)
-                    return -ENOMEM;
-                auto base = reinterpret_cast<uintptr_t>(output.get());
-                if (file.dataspace->map_region(0, L4Re::Dataspace::F::RW, base, base + length) < 0)
-                    return -ENOMEM;
-                uLongf written = length;
-                if (uncompress(output.get(), &written, src + 4, size - 4) != Z_OK || written != length)
-                    return -EIO;
-                file.size = length;
-                return 0;
-            }
-            if (size > Max_file_bytes)
-                return -EFBIG;
-            long result = memory->alloc(size, file.dataspace);
-            if (result < 0)
-                return -ENOMEM;
-            file.size = size;
-            return file.dataspace->copy_in(0, archive, pos, size) < 0 ? -EIO : 0;
-        }
-        pos += (size + Block - 1) & ~(Block - 1);
+        index_ok = ok;
     }
-    return file.directory_entries.empty() ? -ENOENT : 0;
+    if (!index_ok)
+        return -EIO;
+    if (file.kind == File_object::Kind::Directory) {
+        auto it = directories.find(name);
+        if (it == directories.end() || it->second.empty())
+            return -ENOENT;
+        file.directory_entries = it->second;
+        return 0;
+    }
+    if (dir_paths.find(name) != dir_paths.end())
+        return -EISDIR;
+    auto it = entries.find(name);
+    if (it == entries.end())
+        return -ENOENT;
+    auto const &entry = it->second;
+    auto memory = env->get_cap<L4Re::Mem_alloc>("linux_memory");
+    if (!memory.is_valid())
+        return -EACCES;
+    if (entry.compressed) {
+        uint32_t length;
+        if (entry.size <= sizeof(length))
+            return -EIO;
+        auto src = region.get() + entry.pos;
+        std::memcpy(&length, src, sizeof(length));
+        if (!length)
+            return -EIO;
+        if (length > Max_file_bytes)
+            return -EFBIG;
+        L4Re::Rm::Unique_region<unsigned char *> output;
+        unsigned align = file_alignment(length);
+        // 連続領域を確保できなくても、従来のページ単位の割当てで読めるようにする。
+        bool contiguous = align > L4_PAGESHIFT
+            && memory->alloc(length, file.dataspace, L4Re::Mem_alloc::Continuous, align) >= 0;
+        if (!contiguous && memory->alloc(length, file.dataspace) < 0)
+            return -ENOMEM;
+        using F = L4Re::Rm::F;
+        if (env->rm()->attach(&output, length, F::Search_addr | F::RW | F::No_eager_map,
+                              L4::Ipc::make_cap(file.dataspace, L4_CAP_FPAGE_RW), 0, align) < 0)
+            return -ENOMEM;
+        auto base = reinterpret_cast<uintptr_t>(output.get());
+        if (file.dataspace->map_region(0, L4Re::Dataspace::F::RW, base, base + length) < 0)
+            return -ENOMEM;
+        uLongf written = length;
+        if (uncompress(output.get(), &written, src + 4, entry.size - 4) != Z_OK || written != length)
+            return -EIO;
+        file.size = length;
+        return 0;
+    }
+    if (entry.size > Max_file_bytes)
+        return -EFBIG;
+    long result = memory->alloc(entry.size, file.dataspace);
+    if (result < 0)
+        return -ENOMEM;
+    file.size = entry.size;
+    return file.dataspace->copy_in(0, archive, entry.pos, entry.size) < 0 ? -EIO : 0;
 }
 
 long load_file(File_namespace &root, std::string const &name, std::shared_ptr<File_object> &output)
@@ -905,17 +958,20 @@ long load_file(File_namespace &root, std::string const &name, std::shared_ptr<Fi
             return result;
     } else if (result < 0)
         return result == -L4_EPERM ? -EACCES : -EIO;
-    L4Re::Dataspace::Stats stats{};
-    result = file->dataspace->info(&stats);
-    if (result < 0 && l4_error(L4::Cap<L4::Meta>(file->dataspace.cap())->supports(L4Re::Namespace::Protocol)) > 0)
-        return -EISDIR;
-    if (result < 0 || stats.size > Max_file_bytes)
-        return result < 0 ? -EIO : -EFBIG;
-    // allocatorのページ丸めをファイルの論理サイズに含めない。
-    if (!file->size)
-        file->size = stats.size;
-    if (file->size > stats.size)
-        return -EIO;
+    // archive_file()は論理サイズと確保サイズを確定済みのため、Moeへのinfo IPCを省略する。
+    if (direct || !file->size) {
+        L4Re::Dataspace::Stats stats{};
+        result = file->dataspace->info(&stats);
+        if (result < 0 && l4_error(L4::Cap<L4::Meta>(file->dataspace.cap())->supports(L4Re::Namespace::Protocol)) > 0)
+            return -EISDIR;
+        if (result < 0 || stats.size > Max_file_bytes)
+            return result < 0 ? -EIO : -EFBIG;
+        // allocatorのページ丸めをファイルの論理サイズに含めない。
+        if (!file->size)
+            file->size = stats.size;
+        if (file->size > stats.size)
+            return -EIO;
+    }
     if (file->size) {
         size_t mapped = (file->size + Page_size - 1) & ~(Page_size - 1);
         result = L4Re::Env::env()->rm()->attach(&file->data, mapped,
@@ -925,7 +981,7 @@ long load_file(File_namespace &root, std::string const &name, std::shared_ptr<Fi
             return -ENOMEM;
         // 大きなROMはヘッダだけ調べて閉じることが多い。先頭で読取りを確認し、
         // 残りのページは実際に読んだときにRMから受け取る。
-        size_t eager = direct && root.immutable && mapped > File_namespace::Cache_bytes
+        size_t eager = root.immutable && mapped > File_namespace::Small_file_bytes
             ? Page_size : mapped;
         auto base = reinterpret_cast<uintptr_t>(file->data);
         result = file->dataspace->map_region(0, L4Re::Dataspace::F::R, base, base + eager);
@@ -940,8 +996,8 @@ long load_file(File_namespace &root, std::string const &name, std::shared_ptr<Fi
     // Dataspaceのnative inodeはないため、公開namespace内の名前をこのtask内のidentityにする。
     file->inode = identity + 1;
     file->named_file = true;
-    // 本体をキャッシュできない大きなファイルも、statやaccessのたびに再展開しない。
-    if (root.immutable && file->size > File_namespace::Cache_bytes) {
+    // 大きなファイルは本体をキャッシュから追い出しても、statやaccessのたびに再展開しない。
+    if (root.immutable && file->size > File_namespace::Small_file_bytes) {
         Linux_stat stat{};
         regular_stat(*file, stat);
         if (root.metadata.size() <= identity) root.metadata.resize(identity + 1);
@@ -964,13 +1020,26 @@ long lookup_file(File_namespace &root, char const *path, std::shared_ptr<File_ob
         output = std::move(file);
         return 0;
     }
+    static l4_cap_idx_t cached_root_cap = L4_INVALID_CAP;
+    static std::unordered_set<std::string> missing_files;
+    if (root.immutable) {
+        if (cached_root_cap != root.capability.cap()) {
+            cached_root_cap = root.capability.cap();
+            missing_files.clear();
+        }
+        if (missing_files.find(name) != missing_files.end())
+            return -ENOENT;
+    }
     result = load_file(root, name, output);
     // 空きslot・写像の不足をcacheだけで引き起こさない。開いているfdの参照は回収されない。
     if (result == -ENOMEM && root.clear_cache())
         result = load_file(root, name, output);
-    // 成功した実体だけを保持し、ENOENT/EACCESや失敗途中のCapabilityを再利用しない。
+    // 成功した実体だけを保持し、EACCESや失敗途中のCapabilityを再利用しない。
+    // 不変namespaceでのENOENTは再度のMoe IPCを避けるため記録する。
     if (result >= 0)
         root.remember(name, output);
+    else if (result == -ENOENT && root.immutable && missing_files.size() < 4096)
+        missing_files.insert(name);
     return result;
 }
 
@@ -1001,7 +1070,7 @@ long inotify_call(Thread_state &thread, Registers const &r)
         watch.paths[id - 1].clear();
         watch.removed.push_back(id);
         watch.readiness.notify(Ready_read);
-        runtime_notify();
+        notify_state_change();
         return 0;
     }
     std::string name;
@@ -1031,34 +1100,39 @@ long read_file(Thread_state &thread, Registers const &r)
         while (removed.empty()) {
             if (description->status_flags() & O_NONBLOCK) return -EAGAIN;
             if (thread.process->group_exiting || signal_ready(thread)) return -EINTR;
-            runtime_wait();
+            wait_state_change();
         }
         uint32_t event[] = {uint32_t(removed.front()), 0x8000, 0, 0};
         if (r.rdx < sizeof(event)) return -EINVAL;
-        if (!thread.process->address_space->writable(r.rsi, sizeof(event))) return -EFAULT;
-        std::memcpy(reinterpret_cast<void *>(r.rsi), event, sizeof(event));
+        if (!Guest_access(*thread.process->address_space).store(r.rsi, event)) return -EFAULT;
         removed.erase(removed.begin());
         return sizeof(event);
     }
     if (description && description->object->kind == File_object::Kind::Timer_slack) {
         if ((description->flags & O_ACCMODE) == O_WRONLY)
             return -EBADF;
+        Process_guard guard;
+        std::string text;
+        for (auto t : thread.process->threads)
+            if (!t->exited() && t->tid == description->object->inode) {
+                text = std::to_string(t->timer_slack) + "\n";
+                break;
+            }
+        if (text.empty()) return -ESRCH;
         auto &offset = description->offset;
-        if (offset >= 6)
-            return 0;
-        auto bytes = std::min<size_t>(r.rdx, 6 - offset);
-        if (!thread.process->address_space->writable(r.rsi, bytes))
+        if (offset >= text.size()) return 0;
+        auto bytes = std::min<size_t>(r.rdx, text.size() - offset);
+        if (!Guest_access(*thread.process->address_space).copy_out(r.rsi, text.data() + offset, bytes))
             return -EFAULT;
-        std::memcpy(reinterpret_cast<void *>(r.rsi), "50000\n" + offset, bytes);
         offset += bytes;
         return bytes;
     }
     if (description && description->object->kind == File_object::Kind::Null)
         return (description->flags & O_ACCMODE) == O_WRONLY ? -EBADF : 0;
     if (description && description->object->kind == File_object::Kind::Random) {
-        if (r.rdx && !thread.process->address_space->writable(r.rsi, r.rdx))
-            return -EFAULT;
-        return hardware_random(reinterpret_cast<void *>(r.rsi), r.rdx);
+        Guest_access access(*thread.process->address_space);
+        auto dest = access.output(r.rsi, r.rdx);
+        return r.rdx && !dest ? -EFAULT : hardware_random(dest, r.rdx);
     }
     if (description && description->object->timer)
         return read_timer(thread, *description, r);
@@ -1269,7 +1343,6 @@ static long write_statx(Address_space &space, uint64_t address, Linux_stat const
         uint64_t reserved[14];
     } out{};
     static_assert(sizeof(out) == 256 && offsetof(Linux_statx, rdev_major) == 128);
-    if (!space.writable(address, sizeof(out))) return -EFAULT;
     out.mask = 0x71f; // STATX_BASIC_STATSからATIME、MTIME、CTIMEを除く。
     out.block_size = Page_size;
     out.links = 1;
@@ -1283,8 +1356,7 @@ static long write_statx(Address_space &space, uint64_t address, Linux_stat const
     out.rdev_minor = stat.rdevice & 255;
     out.dev_major = stat.device >> 8;
     out.dev_minor = stat.device & 255;
-    std::memcpy(reinterpret_cast<void *>(address), &out, sizeof(out));
-    return 0;
+    return Guest_access(space).store(address, out) ? 0 : -EFAULT;
 }
 
 long stat_at(Thread_state &thread, Registers const &r)
@@ -1361,8 +1433,7 @@ long statfs_file(Thread_state &thread, Registers const &r)
         stat.blocks = stats.mem_limit / Page_size;
         stat.blocks_free = stat.blocks_available = stats.mem_free / Page_size;
     }
-    std::memcpy(reinterpret_cast<void *>(r.rsi), &stat, sizeof(stat));
-    return 0;
+    return Guest_access(space).store(r.rsi, stat) ? 0 : -EFAULT;
 }
 
 long read_vector(Thread_state &thread, Registers const &r)
@@ -1380,11 +1451,10 @@ long read_vector(Thread_state &thread, Registers const &r)
         return -EINVAL;
     if (!r.rdx)
         return 0;
-    if (!space.readable(r.rsi, r.rdx * sizeof(Io_vector)))
-        return -EFAULT;
     // 読み取り先がiovec自身と重なっても、後続の要素の解釈を変えないよう先に複製する。
     std::array<Io_vector, Max_io_vectors> vectors;
-    std::memcpy(vectors.data(), reinterpret_cast<void const *>(r.rsi), r.rdx * sizeof(Io_vector));
+    if (!Guest_access(space).copy_in(vectors.data(), r.rsi, r.rdx * sizeof(Io_vector)))
+        return -EFAULT;
     uint64_t total = 0;
     for (uint64_t i = 0; i < r.rdx; ++i) {
         if (vectors[i].size > uint64_t(LONG_MAX) - total)

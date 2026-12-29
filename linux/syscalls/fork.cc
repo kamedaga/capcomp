@@ -42,7 +42,6 @@ constexpr uint64_t Exit_signal_mask = 255;
 constexpr uint64_t Signal_child = 17;
 constexpr uint64_t Fork_syscall = 57;
 constexpr uint64_t Vfork_syscall = 58;
-constexpr size_t Max_children = 8;
 
 long native_error(long error, char const *stage = "snapshot")
 {
@@ -97,44 +96,19 @@ long inherit_named_capabilities(Native_task &child, Task_setup const &setup)
 
 }
 
-// 既にsyscall内なら、runtime_mutexを保持している間はゲストに復帰できない。
-// 実行中のスレッドが次の入口に到達するのを待つ。計算を続ける場合は複製を見送る。
-static bool wait_for_fork_peers(Process_state &process)
-{
-    auto ready = [&] {
-        return std::all_of(process.threads.begin(), process.threads.end(),
-                           [](auto peer) { return peer->in_syscall; });
-    };
-    if (ready()) return true;
-    timespec deadline;
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_nsec += 10000000;
-    if (deadline.tv_nsec >= 1000000000) {
-        ++deadline.tv_sec;
-        deadline.tv_nsec -= 1000000000;
-    }
-    process.fork_waiting = true;
-    while (!ready() && !process.group_exiting)
-        if (pthread_cond_timedwait(&runtime_changed, &runtime_mutex, &deadline)) break;
-    process.fork_waiting = false;
-    pthread_cond_broadcast(&runtime_changed);
-    return ready() && !process.group_exiting && !process.stopped
-        && process.address_space->execution_threads == process.threads.size();
-}
-
 static long start_child(std::shared_ptr<Process_state> const &parent, std::shared_ptr<Child_task> const &child,
-                        L4::Cap<L4Re::Mem_alloc> memory, unsigned timeout)
+                        unsigned timeout)
 {
     auto &children = parent->children;
     children.push_back(child);
     register_child(parent, child);
-    long result = child->native->start(memory);
+    long result = child->native->start();
     timespec deadline;
     clock_gettime(CLOCK_REALTIME, &deadline);
     deadline.tv_sec += timeout;
     if (result >= 0) {
         while (!child->ready && !child->exited) {
-            if (runtime_wait_until(deadline) == ETIMEDOUT) {
+            if (wait_state_change_until(deadline) == ETIMEDOUT) {
                 result = -L4_EIO;
                 break;
             }
@@ -143,6 +117,7 @@ static long start_child(std::shared_ptr<Process_state> const &parent, std::share
     if (result < 0 || !child->ready) {
         unregister_child(child);
         children.erase(std::remove(children.begin(), children.end(), child), children.end());
+        parent->child_events.notify();
         return result < 0 ? native_error(result, "bootstrap") : -EIO;
     }
     return 0;
@@ -150,7 +125,7 @@ static long start_child(std::shared_ptr<Process_state> const &parent, std::share
 
 long clone_process(Thread_state &thread, Registers const &r, std::unique_ptr<Task_provider> provider)
 {
-    ++thread.process->counters.clones;
+    ++thread.counters.clones;
     uint64_t flags = r.rax == Fork_syscall || r.rax == Vfork_syscall ? Signal_child : r.rdi;
     bool vfork = r.rax == Vfork_syscall || (flags & Clone_vfork);
     if ((flags & Clone_vm) && !vfork)
@@ -172,24 +147,11 @@ long clone_process(Thread_state &thread, Registers const &r, std::unique_ptr<Tas
     auto memory = L4Re::Env::env()->get_cap<L4Re::Mem_alloc>("linux_process");
     if (!memory.is_valid())
         return -EACCES;
-    if (!child_receiver().is_valid())
+    auto receiver = child_receiver();
+    if (!receiver.is_valid())
         return -EAGAIN;
-    if (space.execution_threads > 1) {
-        if (vfork || space.execution_threads != process.threads.size())
-            return -EOPNOTSUPP;
-        if (!wait_for_fork_peers(process))
-            return -EAGAIN;
-    }
-    if (process.children.size() >= Max_children)
-        return -EAGAIN;
-    if (stack && (stack < 8 || !space.writable(stack - 8, 8)))
-        return -EFAULT;
-    if ((flags & Clone_parent_settid) && !space.writable(r.rdx, sizeof(int)))
-        return -EFAULT;
-    if ((flags & Clone_child_settid) && !space.writable(r.r10, sizeof(int)))
-        return -EFAULT;
-    if ((flags & Clone_settls) && r.r8 >= 0x0000800000000000ULL)
-        return -EPERM;
+    if (space.execution_threads > 1 && (vfork || space.execution_threads != process.threads.size()))
+        return -EOPNOTSUPP;
     long allocation_error;
     uint32_t pid = allocate_tid(process, &allocation_error);
     if (!pid)
@@ -205,9 +167,26 @@ long clone_process(Thread_state &thread, Registers const &r, std::unique_ptr<Tas
     child->native = std::make_unique<Native_task>(pid, process.family, std::move(provider));
     auto &native = *child->native;
     Task_setup setup;
-    long result = native.create(memory, setup);
+    long result;
+    {
+        State_release unlock;
+        result = native.create(memory, receiver, setup);
+    }
     if (result < 0)
         return native_error(result, "objects");
+    // 他Threadが写像やFD表を変更できたため、全員が止まってから入力を検査する。
+    if (space.execution_threads > 1 && (vfork || space.execution_threads != process.threads.size()))
+        return -EOPNOTSUPP;
+    if (!wait_for_fork_peers(thread))
+        return -EAGAIN;
+    if (stack && (stack < 8 || !space.writable(stack - 8, 8)))
+        return -EFAULT;
+    if ((flags & Clone_parent_settid) && !space.writable(r.rdx, sizeof(int)))
+        return -EFAULT;
+    if ((flags & Clone_child_settid) && !space.writable(r.r10, sizeof(int)))
+        return -EFAULT;
+    if ((flags & Clone_settls) && r.r8 >= 0x0000800000000000ULL)
+        return -EPERM;
     auto image = std::make_unique<Local_dataspace>();
     // 名前のない写像にも固定長のパス領域を予約すると、forkごとに大きな空きが生じる。
     size_t capacity = space.mappings.spans.size();
@@ -263,6 +242,7 @@ long clone_process(Thread_state &thread, Registers const &r, std::unique_ptr<Tas
     snapshot.signal_stack_size = thread.signal_stack_size;
     snapshot.umask = thread.filesystem->umask;
     snapshot.immutable_files = thread.filesystem->root->immutable;
+    snapshot.file_cache_bytes = thread.filesystem->root->cache_bytes;
     snapshot.signal_actions = *process.signal_actions;
     snapshot.registers = r;
     snapshot.registers.rax = 0;
@@ -271,14 +251,18 @@ long clone_process(Thread_state &thread, Registers const &r, std::unique_ptr<Tas
     snapshot.registers.r11 = r.flags;
     snapshot.info = space.info;
     snapshot.comm = thread.comm;
-    snapshot.nice = thread.nice;
+    snapshot.nice = thread.scheduling_policy.child_nice(thread.nice);
+    snapshot.scheduling_policy = thread.scheduling_policy.child();
+    snapshot.no_new_privs = thread.no_new_privs;
+    snapshot.timer_slack = thread.timer_slack;
+    snapshot.scheduling_group = thread.scheduling_group;
     snapshot.main_elf = space.main_elf;
     snapshot.interpreter = space.interpreter;
     if (space.elf_areas.size() > Max_elf_areas)
         return -ENOMEM;
     for (auto const &area : space.elf_areas)
         snapshot.areas[snapshot.area_count++] = {area->address, area->size};
-    std::memcpy(snapshot.fx, reinterpret_cast<unsigned char const *>(&r) - Fx_state_size, sizeof(snapshot.fx));
+    copy_guest_fx(snapshot.fx, thread.execution, r);
     for (auto const &region : space.regions) {
         // 子の標準allocatorはlinux_processに変わる。祖先の標準allocatorで作った
         // Regionを別のquotaにまたがって共有しない。
@@ -290,6 +274,10 @@ long clone_process(Thread_state &thread, Registers const &r, std::unique_ptr<Tas
     result = copy_mappings(space, native, snapshot, copied);
     if (result < 0)
         return native_error(result, "mmap-backing");
+    // 名前空間を継承する fork では共有できないディレクトリを拒否する。
+    // 新しい名前空間なら、開いているファイルの転送可否だけを copy_files で検査する。
+    auto const &tmp = thread.filesystem->temporary;
+    if (setup.inherit_named && tmp && tmp->private_directory()) return -EOPNOTSUPP;
     result = copy_files(thread, native, snapshot, copied);
     if (result < 0)
         return native_error(result, "files");
@@ -307,16 +295,26 @@ long clone_process(Thread_state &thread, Registers const &r, std::unique_ptr<Tas
     if (result < 0)
         return native_error(result);
     native.storage.push_back(std::move(image));
-    result = start_child(thread.process, child, memory, setup.ready_timeout_seconds);
+    // snapshotは確定済み。子のELF配置・環境・stackの構築に親の実行を待たせない。
+    {
+        State_release unlock;
+        result = native.prepare_start(memory);
+    }
+    if (result < 0)
+        return native_error(result, "prepare-start");
+    control_checkpoint(thread);
+    if (process.group_exiting)
+        return -EAGAIN;
+    result = start_child(thread.process, child, setup.ready_timeout_seconds);
     if (result < 0) return result;
     if (flags & Clone_parent_settid)
-        std::memcpy(reinterpret_cast<void *>(r.rdx), &child->pid, sizeof(child->pid));
+        Guest_access(space).store(r.rdx, child->pid);
     log_fork("[capcomp-fork] parent=%u child=%u method=%s cow_bytes=%zu eager_bytes=%zu\n",
              process.pid, child->pid, vfork ? "vfork-shared" : "moe-cow", cow_bytes, eager_bytes);
     if (vfork) {
         // 親のnative stackで待つ間、子だけが共有guest stackを使う。exec完了か終了まで復帰しない。
         while (!child->vfork_done && !child->exited)
-            runtime_wait();
+            wait_state_change();
         // callqが積んだslotは子に再利用され得る。親の元のレジスタと復帰位置をここで戻す。
         std::memcpy(reinterpret_cast<void *>(thread.execution.guest_rsp), &return_ip, sizeof(return_ip));
     }
@@ -376,13 +374,18 @@ int restore_fork_child()
     space.info.executable[sizeof(space.info.executable) - 1] = 0;
     thread.comm = snapshot.comm;
     thread.nice = snapshot.nice;
+    thread.scheduling_policy = snapshot.scheduling_policy;
+    thread.no_new_privs = snapshot.no_new_privs;
+    thread.timer_slack = snapshot.timer_slack;
+    thread.scheduling_group = snapshot.scheduling_group;
     thread.comm.back() = 0;
     space.main_elf = snapshot.main_elf;
     space.interpreter = snapshot.interpreter;
     space.memory = env->get_cap<L4Re::Mem_alloc>("linux_memory");
     process.filesystem->root->capability = env->get_cap<L4Re::Namespace>("linux_files");
-    // 親のnative写像やcacheは転送せず、公開元との不変性の約束だけを引き継ぐ。
+    // 親のnative写像やcacheは転送せず、不変性の約束と容量上限だけを引き継ぐ。
     process.filesystem->root->immutable = snapshot.immutable_files;
+    process.filesystem->root->cache_bytes = snapshot.file_cache_bytes;
     for (size_t i = 0; i < snapshot.name_count; ++i)
         if (!std::memchr(snapshot.names()[i], 0, sizeof(snapshot.names()[i])))
             fail("Invalid snapshot file name");
@@ -463,12 +466,12 @@ int restore_fork_child()
         if (error < 0) fail("Cannot wait for child startup", error);
         drop_startup_capability("linux_start");
     }
-    runtime_lock();
+    lock_state();
     register_thread(thread);
-    runtime_unlock();
+    unlock_state();
     bind_execution(execution);
     int status = capcomp_resume(&execution);
-    unbind_execution();
+    unbind_execution(execution);
     if (thread.next_image)
         status = run_exec_images(thread);
     finish_runtime();

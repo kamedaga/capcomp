@@ -26,6 +26,7 @@ struct Options {
     size_t stack_size = 0;
     bool audit = false;
     bool immutable_files = false;
+    size_t file_cache_bytes = 0;
     bool jit_cache = false;
     bool block_suspend = false;
 };
@@ -44,6 +45,16 @@ Options parse_options(int argc, char **argv)
         } else if (!std::strcmp(option, "--immutable-files")) {
             options.immutable_files = true;
             ++options.guest_index;
+        } else if (!std::strcmp(option, "--file-cache-mib")) {
+            if (options.guest_index + 1 >= argc)
+                fail("Expected file cache size in MiB");
+            char *end;
+            errno = 0;
+            auto mib = std::strtoul(argv[options.guest_index + 1], &end, 10);
+            if (errno || *end || !mib || mib > (SIZE_MAX >> 20))
+                fail("Invalid file cache size");
+            options.file_cache_bytes = mib << 20;
+            options.guest_index += 2;
         } else if (!std::strcmp(option, "--block-suspend")) {
             options.block_suspend = true;
             ++options.guest_index;
@@ -94,10 +105,12 @@ Options parse_options(int argc, char **argv)
             options.guest_index += used;
         }
     }
+    if (options.file_cache_bytes && !options.immutable_files)
+        fail("--file-cache-mib requires --immutable-files");
     if (use_ibtpoline && !switch_guest_gs)
         fail("--ibtpoline requires --guest-gs");
     if (argc <= options.guest_index)
-        fail("Usage: capcomp-runtime [--audit-caps] [--quiet-startup] [--immutable-files] [--guest-gs] [--ibtpoline] [--jit-cache] [--block-suspend] [--stack-size bytes] [--env NAME=value] [--load-min <address>] [--guest-path <path>] <Linux ELF path> [args...]");
+        fail("Usage: capcomp-runtime [--audit-caps] [--quiet-startup] [--immutable-files [--file-cache-mib N]] [--guest-gs] [--ibtpoline] [--jit-cache] [--block-suspend] [--stack-size bytes] [--env NAME=value] [--load-min <address>] [--guest-path <path>] <Linux ELF path> [args...]");
     return options;
 }
 
@@ -113,10 +126,12 @@ void initialize_guest(Thread_state &thread, Options const &options)
     output->console = L4Re::Env::env()->get_cap<L4::Vcon>("linux_stdout");
     process.filesystem->root->capability = L4Re::Env::env()->get_cap<L4Re::Namespace>("linux_files");
     process.filesystem->root->immutable = options.immutable_files;
+    if (options.file_cache_bytes)
+        process.filesystem->root->cache_bytes = options.file_cache_bytes;
     space.memory = L4Re::Env::env()->get_cap<L4Re::Mem_alloc>("linux_memory");
-    runtime_lock();
+    lock_state();
     initialize_terminal(thread);
-    runtime_unlock();
+    unlock_state();
     bool terminal = L4Re::Env::env()->get_cap<void>("linux_tty").is_valid();
     output->terminal = terminal;
     process.filesystem->temporary = open_temporary_files();
@@ -148,12 +163,32 @@ void initialize_guest(Thread_state &thread, Options const &options)
 void report_exit(Process_state const &process)
 {
     long status = process.exit_status;
-    auto const &counters = process.counters;
+    auto const &counters = process.retired_counters;
+#ifdef CAPCOMP_VM_PROFILE
+    auto const &vm = process.address_space->vm_profile;
+    auto report = [](char const *name, Vm_profile::Sample const &sample) {
+        std::printf("[linux-comp] VM %s calls=%llu ticks=%llu\n", name,
+                    (unsigned long long)sample.calls, (unsigned long long)sample.ticks);
+    };
+    report("mmap", vm.mmap);
+    report("mprotect", vm.mprotect);
+    report("munmap", vm.munmap);
+    report("prepare", vm.prepare);
+    report("detach", vm.detach);
+    report("attach", vm.attach);
+    report("rm_attach", vm.rm_attach);
+    report("eager_map", vm.eager_map);
+    report("direct_map", vm.direct_map);
+    report("direct_unmap", vm.direct_unmap);
+    report("write_revoke", vm.write_revoke);
+    report("commit", vm.commit);
+#endif
     std::printf("[linux-comp] Guest exited: status=%ld calls=%llu writes=%llu\n", status,
                 static_cast<unsigned long long>(counters.calls),
                 static_cast<unsigned long long>(counters.writes));
-    std::printf("[linux-comp] Fast calls: getpid_cached=%llu\n",
-                static_cast<unsigned long long>(counters.cached_getpids));
+    std::printf("[linux-comp] Fast calls: getpid_cached=%llu gettid_cached=%llu\n",
+                static_cast<unsigned long long>(counters.cached_getpids),
+                static_cast<unsigned long long>(counters.cached_gettids));
     std::printf("[linux-comp] Resource calls: openat=%llu read=%llu close=%llu mmap=%llu munmap=%llu\n",
                 static_cast<unsigned long long>(counters.opens),
                 static_cast<unsigned long long>(counters.reads),
@@ -231,17 +266,17 @@ extern "C" int capcomp_main(int argc, char **argv)
     drop_startup_capability("rom", options.audit);
     if (verbose_startup)
         std::puts("[linux-comp] Phase 4: Entering Linux ELF");
-    runtime_lock();
+    lock_state();
     register_thread(thread);
-    runtime_unlock();
-    if (use_ibtpoline)
+    unlock_state();
+    if (switch_guest_gs)
         install_fault_handler();
     bind_execution(thread.execution);
     if (verbose_startup)
         std::printf("[linux-comp] TLS: method=%s fallback=kernel-api threads=1\n",
                     thread.execution.guest_fs_selector ? "gdt-selectors" : "kernel-api");
     capcomp_enter(&thread.execution, space.entry(), stack);
-    unbind_execution();
+    unbind_execution(thread.execution);
     if (thread.next_image)
         run_exec_images(thread);
     finish_runtime();

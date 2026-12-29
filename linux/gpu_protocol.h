@@ -7,11 +7,11 @@ namespace Gpu_ipc {
 constexpr long Protocol = 0x5a70;
 constexpr unsigned Command_bytes = 256 * 1024;
 constexpr unsigned Buffer_bytes = 32 * 1024 * 1024;
-constexpr unsigned Slots = 256;
+constexpr unsigned Slots = 512;
 // 同じVirgl context内で、通常のGEMとドライバが発行する共有画像のIDを分ける。
-constexpr unsigned Shared_slots = 32;
-constexpr unsigned Shared_begin = Slots - Shared_slots;
-constexpr unsigned Max_image_bytes = 4 * 1024 * 1024;
+constexpr unsigned Shared_begin = 224;
+constexpr unsigned Shared_slots = Slots - Shared_begin;
+constexpr unsigned Max_image_bytes = 8 * 1024 * 1024;
 
 // MesaはRESOURCE_INFOのIDをVirglコマンドに直接埋め込む。共有画像のIDは全Taskで共通。
 constexpr unsigned resource_id(unsigned session, unsigned handle)

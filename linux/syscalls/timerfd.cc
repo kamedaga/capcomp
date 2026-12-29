@@ -66,8 +66,7 @@ long timer_call(Thread_state &thread, Registers const &r)
         // ゲストからの時計変更は未提供。CANCEL_ON_SETの対象となる時刻変更はない。
         constexpr unsigned Absolute = 1, Cancel_on_set = 2;
         if (r.rsi & ~uint64_t(Absolute | Cancel_on_set)) return -EINVAL;
-        if (!space.readable(r.rdx, sizeof(Setting))) return -EFAULT;
-        std::memcpy(&setting, reinterpret_cast<void const *>(r.rdx), sizeof(setting));
+        if (!Guest_access(space).load(r.rdx, setting)) return -EFAULT;
         if (!setting.value.valid() || !setting.interval.valid()) return -EINVAL;
         if (setting.value.ns()) {
             int64_t delay = setting.value.ns();
@@ -86,7 +85,7 @@ long timer_call(Thread_state &thread, Registers const &r)
         }
         Setting old{{timer.interval / Second, timer.interval % Second},
                     {remaining / Second, remaining % Second}};
-        std::memcpy(reinterpret_cast<void *>(output), &old, sizeof(old));
+        if (!Guest_access(space).store(output, old)) return -EFAULT;
     }
     if (get) return 0;
     timer.deadline = deadline;
@@ -96,7 +95,7 @@ long timer_call(Thread_state &thread, Registers const &r)
         if (auto watch = entry.lock())
             if (auto epoll = watch->epoll.lock())
                 epoll->changed.notify();
-    runtime_notify();
+    notify_state_change();
     return 0;
 }
 
@@ -108,14 +107,13 @@ long read_timer(Thread_state &thread, File_description &file, Registers const &r
     for (;;) {
         int64_t current = now(CLOCK_MONOTONIC);
         if (current >= timer.deadline) {
-            if (!thread.process->address_space->writable(r.rsi, sizeof(uint64_t)))
-                return -EFAULT;
             int64_t elapsed = current - timer.deadline;
             uint64_t count = timer.interval ? 1 + uint64_t(elapsed / timer.interval) : 1;
+            if (!Guest_access(*thread.process->address_space).store(r.rsi, count))
+                return -EFAULT;
             // 再設定時刻を基準にし、処理の遅れが次の周期に累積しないようにする。
             int64_t next = timer.interval ? timer.interval - elapsed % timer.interval : INT64_MAX;
             timer.deadline = next < INT64_MAX - current ? current + next : INT64_MAX;
-            std::memcpy(reinterpret_cast<void *>(r.rsi), &count, sizeof(count));
             return sizeof(count);
         }
         if (file.status_flags() & O_NONBLOCK)
@@ -123,11 +121,11 @@ long read_timer(Thread_state &thread, File_description &file, Registers const &r
         if (thread.process->group_exiting || signal_ready(thread))
             return -EINTR;
         if (timer.deadline == INT64_MAX)
-            runtime_wait();
+            wait_state_change();
         else {
             int64_t remaining = timer.deadline - current;
             int64_t until = now(CLOCK_REALTIME) + std::min<int64_t>(remaining, 86400 * Second);
-            runtime_wait_until({until / Second, until % Second});
+            wait_state_change_until({until / Second, until % Second});
         }
     }
 }

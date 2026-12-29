@@ -118,14 +118,8 @@ void Event_fd::notify(uint32_t events)
 
 long Event_fd::publish()
 {
-    bool was_ready = event.ready();
     long result = event.prepare(Eventfd_waiters);
-    if (result >= 0)
-        result = readiness.prepare();
-    if (result >= 0 && !was_ready)
-        // 公開前のcondvar待機を解除し、共有待機表で待ち直せるようにする。
-        notify(0);
-    return result;
+    return result < 0 ? result : readiness.prepare();
 }
 
 long create_eventfd(Thread_state &thread, Registers const &r)

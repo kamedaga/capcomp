@@ -11,7 +11,7 @@ constexpr uint32_t Allow = 0x7fff0000, Trap = 0x30000, Arch_x86_64 = 0xc000003e;
 
 long install_filter(Thread_state &thread, Registers const &r)
 {
-    if (r.rsi != 2 || thread.filter)
+    if (r.rsi != 2)
         return -EOPNOTSUPP;
     struct Program { uint16_t count; uintptr_t data; } program;
     auto &space = *thread.process->address_space;
@@ -31,7 +31,7 @@ long install_filter(Thread_state &thread, Registers const &r)
         size_t remaining = filter->size() - i - 1;
         switch (op.code) {
         case Load:
-            if (op.value != 0 && op.value != 4)
+            if (op.value != 0 && op.value != 4 && (op.value < 16 || op.value >= 64 || op.value % 4))
                 return -EINVAL;
             break;
         case Jump:
@@ -51,17 +51,39 @@ long install_filter(Thread_state &thread, Registers const &r)
     }
     if (filter->back().code != Return)
         return -EINVAL;
+    // 以前の条件を保持する。ALLOW だけを次のプログラムへの前方分岐に変える。
+    // 次の判定に前のアキュムレータを持ち込まない。
+    if (thread.filter) {
+        auto count = thread.filter->size();
+        if (count + filter->size() > Max_filter_instructions) return -ENOMEM;
+        if (filter->front().code != Load && filter->front().code != Return) return -EOPNOTSUPP;
+        filter->insert(filter->begin(), thread.filter->begin(), thread.filter->end());
+        for (size_t i = 0; i < count; ++i) {
+            auto &op = (*filter)[i];
+            if (op.code == Return && op.value == Allow)
+                op = {Jump, 0, 0, uint32_t(count - i - 1)};
+        }
+    }
     thread.filter = std::move(filter);
     return 0;
 }
 
-bool permits(Syscall_filter const &filter, uint32_t number)
+bool permits(Syscall_filter const &filter, Registers const &r)
 {
     uint32_t value = 0;
     for (size_t i = 0; i < filter.size();) {
         auto &op = filter[i++];
         switch (op.code) {
-        case Load: value = op.value ? Arch_x86_64 : number; break;
+        case Load:
+            if (op.value == 0) value = r.rax;
+            else if (op.value == 4) value = Arch_x86_64;
+            else {
+                uint64_t args[] = {r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9};
+                unsigned offset = op.value - 16;
+                if (offset >= sizeof args || offset % 4) return false;
+                value = args[offset / 8] >> (offset % 8 * 8);
+            }
+            break;
         case Jump: i += op.value; break;
         case Equal: i += value == op.value ? op.yes : op.no; break;
         case Greater: i += value > op.value ? op.yes : op.no; break;

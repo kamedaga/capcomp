@@ -35,8 +35,6 @@ void register_control_process(std::shared_ptr<Process_state> const &process);
 void start_control();
 void finish_control();
 void sync_control(Process_state &process);
-extern thread_local Thread_state *active_syscall;
-void control_checkpoint(Thread_state &thread);
+void request_checkpoint(Thread_state &thread);
 unsigned ready_signal(Thread_state const &thread);
-extern "C" long capcomp_l4_async(Registers *registers, Thread_state *thread);
 }

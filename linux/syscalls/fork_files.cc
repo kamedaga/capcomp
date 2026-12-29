@@ -11,9 +11,6 @@ namespace Capcomp {
 long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapshot, Copied_backings &copied)
 {
     auto &process = *thread.process;
-    // Task内のファイル表は子Taskから参照できない。共有版の/tmpだけを継承する。
-    if (thread.filesystem->temporary && thread.filesystem->temporary->private_directory())
-        return -EOPNOTSUPP;
     size_t index = 0;
     for (unsigned fd = 0; fd < thread.files->entries().size(); ++fd) {
         auto const &entry = thread.files->entries()[fd];
@@ -303,15 +300,12 @@ void restore_files(Process_state &process, Fork_snapshot const &snapshot, Restor
             file->dataspace = L4::Cap<L4Re::Dataspace>(record.object);
             if (file->size) {
                 size_t size = (file->size + Page_size - 1) & ~(Page_size - 1);
+                // 直後の close/exec で破棄される FD もある。読取り時に RM が必要なページだけを写像する。
                 result = env->rm()->attach(&file->data, size,
                                            L4Re::Rm::F::R | L4Re::Rm::F::Search_addr | L4Re::Rm::F::No_eager_map,
                                            file->dataspace);
                 if (result < 0)
                     fail("Cannot restore an inherited file", result);
-                result = file->dataspace->map_region(0, L4Re::Dataspace::F::R,
-                    reinterpret_cast<uintptr_t>(file->data), reinterpret_cast<uintptr_t>(file->data) + size);
-                if (result < 0)
-                    fail("Cannot map an inherited file", result);
             }
         }
         description->shared_offset = std::make_shared<Shared_offset>();

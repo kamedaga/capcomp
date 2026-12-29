@@ -1,6 +1,7 @@
 #pragma once
 
 #include "entry_context.h"
+#include "syscalls/wait_queue.h"
 #include "fd_table.h"
 #include "syscalls/identity.h"
 #include "syscalls/seccomp.h"
@@ -48,7 +49,7 @@ static_assert(sizeof(Child_info) == 128, "Linux x86-64のsiginfo配置と一致�
 struct Syscall_counters {
     uint64_t calls = 0;
     uint64_t writes = 0;
-    uint64_t cached_getpids = 0;
+    uint64_t cached_getpids = 0, cached_gettids = 0;
     uint64_t clones = 0;
     uint64_t waits = 0;
     uint64_t waitids = 0;
@@ -71,6 +72,8 @@ struct Syscall_counters {
     uint64_t tid_sets = 0;
     uint64_t writevs = 0;
     uint64_t ioctls = 0;
+
+    void add(Syscall_counters const &other);
 };
 
 // Linuxのプロセス（thread group）。ジョブ制御のprocess groupとは別の単位。
@@ -79,6 +82,7 @@ struct Syscall_counters {
 struct Process_state {
     uint64_t memlock[2] = {1ULL << 30, 1ULL << 30};
     uint64_t nice_limit[2] = {};
+    bool allow_realtime = false;
     Guest_identity identity;
     bool fork_child = false;
     uint32_t pid = 1;
@@ -86,11 +90,16 @@ struct Process_state {
     std::shared_ptr<Address_space> address_space;
     std::shared_ptr<Fd_table> files = std::make_shared<Fd_table>();
     std::shared_ptr<Fs_context> filesystem;
-    Syscall_counters counters;
+    // exit_thread が終了したスレッドの統計だけを一度ずつ加算する。
+    Syscall_counters retired_counters;
     std::shared_ptr<Process_family> family;
     std::vector<std::shared_ptr<Child_task>> children;
+    Wait_queue child_events;
     std::shared_ptr<Signal_actions> signal_actions = std::make_shared<Signal_actions>();
     std::vector<struct Thread_state *> threads;
+    // Optional policy update, called under the state locks by the control thread.
+    void (*sync_scheduling)(Thread_state &) = nullptr;
+    uint64_t observed_signal_generation = 0;
     uint64_t pending_signals = 0;
     Child_info child_info;
     std::weak_ptr<Process_state> parent;
@@ -111,6 +120,21 @@ struct Suspend_cap {
     bool effective = false, permitted = false, inheritable = false;
 };
 
+// Task内の実行制御用。他スレッドからの観測はFilesとProcessの両方を保持する。
+// Syscallにはロックを一時解放して行う処理も含む。Waitingは復帰前に必ず
+// control_checkpointを通る待機、Parkedはその安全点で停止中の状態。
+enum class Thread_phase { Guest, Syscall, Waiting, Parked, Exited };
+
+// syscallの上書きはゲスト起動前に登録され、以降は不変。
+inline bool override_getpid, override_gettid;
+
+struct Scheduling_policy {
+    static constexpr int Reset_on_fork = 0x40000000;
+    int policy = 0, priority = 0;
+    Scheduling_policy child() const { return policy & Reset_on_fork ? Scheduling_policy{} : *this; }
+    int child_nice(int nice) const { return (policy & Reset_on_fork) && nice < 0 ? 0 : nice; }
+};
+
 struct Thread_state {
     Suspend_cap suspend;
     std::shared_ptr<Syscall_filter const> filter;
@@ -128,11 +152,19 @@ struct Thread_state {
     std::shared_ptr<Fs_context> filesystem;
     uint32_t tid;
     int nice = 0;
+    Scheduling_policy scheduling_policy;
+    bool no_new_privs = false;
+    uint64_t timer_slack = 50000;
+    uint32_t scheduling_group = 0; // Opaque to the Linux layer.
+    int inherited_nice = 19;
+    static constexpr unsigned Default_quantum_us = 3000;
+    unsigned scheduled_quantum_us = Default_quantum_us;
     std::array<char, 16> comm{};
     // native IPCやTLSの途中では破棄しない。停止用IPと、その前の復帰先をスレッド別に保持する。
     uintptr_t native_thread = 0;
     uintptr_t parked_ip = 0;
-    bool in_syscall = false;
+    Thread_phase phase = Thread_phase::Guest;
+    bool exited() const { return phase == Thread_phase::Exited; }
     std::pair<std::string, std::string> creation_xattr;
     uintptr_t clear_child_tid = 0;
     uintptr_t retiring_stack_page = 0;
@@ -144,26 +176,35 @@ struct Thread_state {
     std::vector<uintptr_t> signal_frames;
     bool restore_signal_mask = false;
     uint64_t saved_signal_mask = 0;
-    bool exited = false;
+    Syscall_counters counters;
     int exit_status = 0;
     Execution_context execution;
     std::shared_ptr<Exec_image> next_image;
 
-    void refresh_getpid_cache()
+    // 時刻取得でも停止要求や保留中のsignalがあれば通常入口に戻す。
+    bool time_entry_enabled = false;
+
+    void refresh_id_cache()
     {
         // pendingがmasked/defaultでも保守的に通常経路へ戻す。配送条件の二重実装を避ける。
-        // 呼出元は起動前かruntime mutex内。別Threadの入口による読出しとはatomicに同期する。
-        bool can_use_cache = !filter && !execution.guest_gs && !exited && !process->group_exiting && !process->stopped
-            && !process->pending_signals && !pending_signals;
-        uintptr_t pid = can_use_cache ? process->pid : 0;
+        // 呼出元は起動前か状態ロック内。別Threadの入口による読出しとはatomicに同期する。
+        bool running = !exited() && !process->group_exiting && !process->stopped
+            && !process->fork_waiting && !process->pending_signals && !pending_signals;
+        __atomic_store_n(&time_entry_enabled, running, __ATOMIC_RELEASE);
+        bool can_use_cache = running && !filter;
+        uintptr_t pid = can_use_cache && !override_getpid ? process->pid : 0;
+        uintptr_t id = can_use_cache && !override_gettid ? tid : 0;
+        __atomic_store_n(&execution.anchor[8], id, __ATOMIC_RELEASE);
         __atomic_store_n(&execution.anchor[4], pid, __ATOMIC_RELEASE);
     }
 
     void collect_cached_calls()
     {
-        // 実行中の他Threadからは呼ばない。通常入口か自身の終了経路でだけ統計を移す。
-        process->counters.calls += execution.anchor[5];
-        process->counters.cached_getpids += execution.anchor[5];
+        // 入口アセンブリが所有する値は、このスレッド自身が回収する。
+        counters.calls += execution.anchor[5] + execution.anchor[9];
+        counters.cached_gettids += execution.anchor[9];
+        execution.anchor[9] = 0;
+        counters.cached_getpids += execution.anchor[5];
         execution.anchor[5] = 0;
     }
 };

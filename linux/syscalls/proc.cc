@@ -1,3 +1,4 @@
+#include "control.h"
 #include "proc.h"
 #include "../extension.h"
 #include "ram_files.h"
@@ -20,12 +21,22 @@ bool set_executable(Address_space &space, char const *path)
     return true;
 }
 
+static void publish_comm(Thread_state const &thread)
+{
+    auto &process = *thread.process;
+    if (thread.tid != process.pid || !process.family) return;
+    Family_lock lock(*process.family);
+    if (auto record = find_record(lock.get(), process.pid))
+        record->comm = thread.comm;
+}
+
 void reset_comm(Thread_state &thread)
 {
     auto name = std::strrchr(thread.process->address_space->info.executable, '/');
     thread.comm.fill(0);
     if (name)
         std::memcpy(thread.comm.data(), name + 1, strnlen(name + 1, thread.comm.size() - 1));
+    publish_comm(thread);
 }
 
 namespace {
@@ -59,8 +70,8 @@ long name_mapping(Address_space &space, Registers const &r)
     if (!label.empty())
         label = "[anon:" + label + "]";
     auto next = layout.modify(r.rdx, length, [&](auto &span) { span.label = label; });
-    layout.coalesce(next);
-    if (next.size() > Max_mappings)
+    Mapping_write write(space.mapping_lock);
+    if (!layout.prepare(next))
         return -ENOMEM;
     layout.commit(next);
     return 0;
@@ -96,12 +107,20 @@ long process_control(Thread_state &thread, Registers const &r)
 {
     auto &space = *thread.process->address_space;
     switch (r.rdi) {
+    case 38: // PR_SET_NO_NEW_PRIVS。exec でファイル由来の権限は付与しない。
+        if (r.rsi != 1 || r.rdx || r.r10 || r.r8) return -EINVAL;
+        thread.no_new_privs = true;
+        return 0;
+    case 39: // PR_GET_NO_NEW_PRIVS
+        if (r.rsi || r.rdx || r.r10 || r.r8) return -EINVAL;
+        return thread.no_new_privs;
     case 21: return thread.filter ? 2 : 0; // PR_GET_SECCOMP
     case 22: return install_filter(thread, r); // PR_SET_SECCOMP
     case 29: // PR_SET_TIMERSLACK
-        return r.rsi == 50000 || !r.rsi ? 0 : -EOPNOTSUPP;
+        thread.timer_slack = r.rsi ? r.rsi : 50000;
+        return 0;
     case 30: // PR_GET_TIMERSLACK
-        return 50000;
+        return thread.timer_slack;
     case 7: // PR_GET_KEEPCAPS
         return thread.process->identity.keep_caps;
     case 8: // PR_SET_KEEPCAPS
@@ -127,6 +146,7 @@ long process_control(Thread_state &thread, Registers const &r)
                 break;
         }
         thread.comm = name;
+        publish_comm(thread);
         return 0;
     }
     case 16: // PR_GET_NAME
@@ -187,12 +207,50 @@ long proc_link(Thread_state &thread, std::string const &name, std::string &targe
     return 0;
 }
 
+// 同じプロセス表のPIDだけを扱う。別Taskのアドレスやネイティブの状態は公開しない。
+static bool family_proc(Process_state const &process, std::string const &name, std::string &text)
+{
+    if (!process.family || name.compare(0, 5, "proc/") || name.size() <= 5 || name[5] == '0')
+        return false;
+    uint32_t pid = 0;
+    size_t i = 5;
+    for (; i < name.size() && name[i] >= '0' && name[i] <= '9'; ++i) {
+        unsigned digit = name[i] - '0';
+        if (pid > (INT32_MAX - digit) / 10) return false;
+        pid = pid * 10 + digit;
+    }
+    bool status = name.compare(i, name.npos, "/status") == 0;
+    if (!pid || (!status && name.compare(i, name.npos, "/stat"))) return false;
+    auto record = process_record(process, pid);
+    if (!record.pid || record.reaped) return false;
+    char state = record.state == Process_record::Exited ? 'Z'
+               : record.state == Process_record::Stopped ? 'T' : 'R';
+    if (status) {
+        char buf[512];
+        std::snprintf(buf, sizeof(buf), "Name:\t%.15s\nState:\t%c\nTgid:\t%u\nPid:\t%u\nPPid:\t%u\n"
+                      "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
+                      record.comm.data(), state, pid, pid, record.parent,
+                      record.uid.real, record.uid.effective, record.uid.saved, record.uid.effective,
+                      record.gid.real, record.gid.effective, record.gid.saved, record.gid.effective);
+        text = buf;
+    } else {
+        record.comm.back() = 0;
+        text = std::to_string(pid) + " (" + record.comm.data() + ") " + state
+            + " " + std::to_string(record.parent) + " " + std::to_string(record.group)
+            + " " + std::to_string(record.session);
+        for (size_t field = 7; field <= 52; ++field) text += " 0";
+        text += "\n";
+    }
+    return true;
+}
+
 long proc_file(Thread_state &thread, std::string const &name, std::shared_ptr<File_object> &file)
 {
     auto &process = *thread.process;
     auto &space = *process.address_space;
     auto &info = space.info;
     std::string text;
+    Process_guard guard;
     auto leader = std::find_if(process.threads.begin(), process.threads.end(),
                                [&](auto t) { return t->tid == process.pid; });
     auto &main = leader == process.threads.end() ? thread : **leader;
@@ -215,6 +273,10 @@ long proc_file(Thread_state &thread, std::string const &name, std::shared_ptr<Fi
         // ゲストに見える固定の公開rootのみ。ホストのマウント表を転送しない。
         text = "namespace / capcomp ro 0 0\n";
         if (thread.filesystem->ram) text += "tmpfs /" + thread.filesystem->ram->root + " tmpfs rw,nosuid,nodev 0 0\n";
+        std::string extra;
+        long result = module_proc_text(thread, name, extra);
+        if (result < 0) return result;
+        if (result) text += extra;
         std::shared_ptr<File_object> mounts;
         if (!lookup_file(*thread.filesystem->root, "proc/mounts", mounts) && mounts->size)
             text.append(reinterpret_cast<char const *>(mounts->data), mounts->size);
@@ -236,7 +298,10 @@ long proc_file(Thread_state &thread, std::string const &name, std::shared_ptr<Fi
         // 未計測のCPU時間などはゼロとし、nativeの番地は返さない。
         uint64_t fields[53]{};
         fields[4] = parent_pid(process);
-        fields[18] = 20 + main.nice;
+        auto sched = main.scheduling_policy;
+        fields[18] = sched.priority ? -1 - sched.priority : 20 + std::min(main.nice, main.inherited_nice);
+        fields[40] = sched.priority;
+        fields[41] = sched.policy & ~Scheduling_policy::Reset_on_fork;
         fields[19] = main.nice;
         fields[20] = process.threads.size();
         fields[28] = info.initial_sp;
@@ -255,7 +320,7 @@ long proc_file(Thread_state &thread, std::string const &name, std::shared_ptr<Fi
                       process.identity.gid.real, process.identity.gid.effective, process.identity.gid.saved, process.identity.gid.effective,
                       process.threads.size());
         text = status;
-    } else {
+    } else if (!family_proc(process, name, text)) {
         long result = module_proc_text(thread, name, text);
         if (result <= 0) return result ? result : -ENOENT;
     }

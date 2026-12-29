@@ -38,8 +38,11 @@ static int check(char const *operation, long expected)
         long address = call(SYS_mmap, 0, 128 * 1024, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (expected) {
+            // 専用 Dataspace の匿名写像でも、初回アクセス前に quota を検査する。
+            long large = call(SYS_mmap, 0, 16 * 1024 * 1024, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             int fds[2];
-            return address == expected && (expected != -EACCES
+            return large == expected && address == expected && (expected != -EACCES
                 || call(SYS_pipe2, (long)fds, 0, 0, 0, 0, 0) == -EACCES);
         }
         if (address <= 0) return 0;

@@ -16,12 +16,14 @@ if [[ ! -f build/zydis/dependencies/zycore/include/Zycore/Types.h ]]; then
 fi
 make -C linux "${args[@]}"
 archive="$out/ext-pkg$root/linux/OBJ-amd64_gen-std-l4f/libcapcomp-linux.p.a"
-ld -shared -Bsymbolic -z now -z text -z max-page-size=4096 --hash-style=sysv \
+ld -shared --defsym=capcomp_preserves_x87=1 -Bsymbolic -z now -z text -z max-page-size=4096 --hash-style=sysv \
     --version-script=linux/exports.map -e capcomp_main -soname linux-comp.so \
     -o build/linux-comp.so --whole-archive "$archive" --no-whole-archive
 strip --strip-unneeded build/linux-comp.so
 python3 tools/imports.py build/linux-comp.so "$@" >build/exports.inc.tmp
 cmp -s build/exports.inc{.tmp,} || mv build/exports.inc{.tmp,}
 rm -f build/exports.inc.tmp
+make -C scheduler "${args[@]}"
 make -C runtime "${args[@]}"
-cp "$out/bin/amd64_gen/l4f/capcomp-runtime" build/
+python3 tools/check-x87.py "$out/ext-pkg$root/runtime/OBJ-amd64_gen-std-l4f/capcomp-runtime" build/linux-comp.so "$@"
+cp "$out/bin/amd64_gen/l4f/"{capcomp-runtime,scheduler-proxy} build/

@@ -54,7 +54,7 @@ struct Fd_table {
     void close_on_exec();
     Fd_token token(unsigned fd) const { return {fd, slots[fd].generation}; }
     void close_if_current(Fd_token token);
-    // runtime_lockを保持したまま番号を選び、受信に成功してからreplaceで公開する。
+    // Filesロックを保持したまま番号を選び、受信に成功してからreplaceで公開する。
     bool find_free_fds(unsigned *numbers, size_t count);
 
 

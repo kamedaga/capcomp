@@ -3,6 +3,7 @@
 #include "fd_transfer.h"
 #include "futex.h"
 #include "pipe.h"
+#include <atomic>
 
 namespace Capcomp {
 constexpr unsigned Socket_stream = 1, Socket_dgram = 2, Socket_seqpacket = 5;
@@ -33,6 +34,8 @@ struct Socket_pair {
         uint32_t locked;
         uint32_t sequence;
         bool read_closed[2], write_closed[2];
+        // 名前のない socketpair でも fork / FD 転送後の受信側と共有する。
+        bool passcred[2];
         Owner owners[32];
         Readiness_state readiness;
         Ring rings[2];
@@ -49,7 +52,8 @@ struct Socket_pair {
     };
     uint64_t id = 0;
     unsigned type = Socket_stream;
-    uint32_t owner_id = 0;
+    // SOCK_SEQPACKETのFD公開で、別スレッドのリング操作中にも所有者が確定し得る。
+    std::atomic<uint32_t> owner_id{0};
     uint32_t owner() const;
     // 別family同士の接続は下位2ビットを端点(1,2)に予約する。
     uint32_t child_owner(uint32_t pid) const { return owner_id ? (pid << 2) | (owner_id & 3) : pid; }
@@ -79,8 +83,13 @@ uint64_t allocate_socket_id();
 long create_socket_gate(L4Re::Util::Unique_cap<L4::Ipc_gate> &gate, uint64_t id);
 void register_socket_pair(std::shared_ptr<Socket_pair> const &socket);
 long ensure_socket_gate(Socket_pair &socket);
+constexpr uint32_t Delegated_owner = UINT32_MAX - 1;
+long connect_delegated_stream(std::shared_ptr<Socket_pair> const &, uint32_t,
+                              L4Re::Util::Unique_cap<L4::Ipc_gate>);
 std::shared_ptr<File_description> make_socket_description(std::shared_ptr<Socket_pair> const &socket, unsigned side, unsigned flags);
 long shutdown_socket(Thread_state &thread, Registers const &r);
+long make_packet_channel(Thread_state &, std::shared_ptr<File_description> (&ends)[2],
+                         void const *packet, size_t size);
 long create_socketpair(Thread_state &thread, Registers const &r);
 long socket_message(Thread_state &thread, Registers const &r, bool write);
 long transfer_socket(Thread_state &thread, File_description &file, Io_vector const *vectors,

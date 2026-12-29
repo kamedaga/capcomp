@@ -49,8 +49,9 @@ int Fd_table::close(unsigned fd)
     auto file = get(fd);
     if (!file) return -EBADF;
     bool wake = readiness_source(*file) || file->object->epoll || file->object->terminal;
+    if (file->object->ops) file->object->ops->descriptor_closed();
     slots[fd] = {};
-    if (wake) runtime_notify();
+    if (wake) notify_state_change();
     return 0;
 }
 

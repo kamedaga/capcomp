@@ -1,3 +1,4 @@
+#include "control.h"
 #include "../guest.h"
 #include <algorithm>
 #include <cerrno>
@@ -125,6 +126,12 @@ void commit_id_change(Thread_state &thread, Id_change const &change)
             cap.effective = cap.permitted;
     }
     ids = next;
+    auto &process = *thread.process;
+    if (process.family) {
+        Family_lock lock(*process.family);
+        if (auto record = find_record(lock.get(), process.pid))
+            (group ? record->gid : record->uid) = next;
+    }
 }
 
 long identity_call(Thread_state &thread, Registers const &r)
