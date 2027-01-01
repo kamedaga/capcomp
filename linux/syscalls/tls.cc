@@ -66,6 +66,7 @@ void prepare_fs_selectors(Execution_context &context, l4_utcb_t *utcb)
 
 void bind_execution(Execution_context &context)
 {
+    bind_pager(context);
     if (use_ibtpoline)
         bind_child_fault_handler(context);
     auto utcb = l4_utcb();
@@ -113,6 +114,7 @@ void unbind_execution(Execution_context &context)
         fail("Invalid native UTCB anchor");
     if (set_gs(reinterpret_cast<uintptr_t>(native_anchor), utcb) < 0)
         __builtin_trap();
+    unbind_pager(context);
     if (switch_guest_gs && context.native_fs_selector)
         capcomp_bind_utcb(nullptr);
     asm volatile("mov %w0,%%fs" :: "r"(context.original_fs_selector) : "memory");
@@ -149,10 +151,7 @@ long arch_prctl(Thread_state &thread, Registers const &r)
         return set_guest_fs(thread.execution, r.rsi);
     }
     if (r.rdi == Arch_get_fs) {
-        if (!space.writable(r.rsi, sizeof(guest_fs)))
-            return -EFAULT;
-        std::memcpy(reinterpret_cast<void *>(r.rsi), &guest_fs, sizeof(guest_fs));
-        return 0;
+        return Guest_access(space).store(r.rsi, guest_fs) ? 0 : -EFAULT;
     }
     if (switch_guest_gs && r.rdi == 0x1001) { // ARCH_SET_GS
         if (r.rsi >= User_address_end)
@@ -163,10 +162,7 @@ long arch_prctl(Thread_state &thread, Registers const &r)
         return 0;
     }
     if (switch_guest_gs && r.rdi == 0x1004) { // ARCH_GET_GS
-        if (!space.writable(r.rsi, sizeof(uintptr_t)))
-            return -EFAULT;
-        std::memcpy(reinterpret_cast<void *>(r.rsi), &thread.execution.guest_gs, sizeof(uintptr_t));
-        return 0;
+        return Guest_access(space).store(r.rsi, thread.execution.guest_gs) ? 0 : -EFAULT;
     }
     return -EOPNOTSUPP;
 }

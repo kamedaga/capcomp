@@ -43,6 +43,21 @@ long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapsho
         if (file.ops) {
             File_cap transfer{};
             long error = file.ops->fork_cap(record.flags, transfer);
+            if (error == -EOPNOTSUPP) {
+                error = file.ops->delegate(description, process.family->memory.cap());
+                if (!error) {
+                    auto &grant = file.ops->delegation;
+                    record.file_protocol = grant.protocol;
+                    // The child holds its own file token. Keeping the parent
+                    // handle until waitpid would extend flock past last close.
+                    child.inherited_files.back() = {nullptr, description.shared_offset};
+                    if (record.alias >= 0) continue;
+                    error = child.add_cap(description.shared_offset->page.cap.get(),
+                                          L4_CAP_FPAGE_RW, &record.position);
+                    if (error < 0) return error;
+                    transfer = {0, grant.cap, L4_CAP_FPAGE_RS};
+                }
+            }
             if (error == -EOPNOTSUPP && entry.close_on_exec) {
                 record.kind = File_object::Kind::Detached;
                 continue;
@@ -50,9 +65,14 @@ long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapsho
             if (error < 0) return error;
             if (record.alias >= 0) continue;
             record.module = transfer.module;
-            error = child.add_cap(L4::Cap<void>(transfer.cap), transfer.rights, &record.object);
-            if (error < 0) return error;
-            continue;
+            // Path-backed module directories use the regular snapshot for the
+            // directory listing and shared position; they need no object cap.
+            if (record.kind != File_object::Kind::Directory || transfer.cap != L4_INVALID_CAP) {
+                error = child.add_cap(L4::Cap<void>(transfer.cap), transfer.rights, &record.object);
+                if (error < 0) return error;
+                continue;
+            }
+            if (record.module == ~0u) return -EINVAL;
         }
         if (file.netlink || file.kind == File_object::Kind::Detached) {
             if (!entry.close_on_exec) return -EOPNOTSUPP;
@@ -220,7 +240,11 @@ void restore_files(Process_state &process, Fork_snapshot const &snapshot, Restor
         auto description = std::make_shared<File_description>();
         description->object = file;
         description->flags = record.flags;
-        if (record.kind == File_object::Kind::External) {
+        if (record.file_protocol) {
+            L4Re::Util::Unique_cap<void> token{L4::Cap<void>(record.object)};
+            if (receive_file(record.file_protocol, *description, token.get().cap(), snapshot.pid) < 0)
+                fail("Cannot restore delegated file");
+        } else if (record.kind == File_object::Kind::External) {
             file->ops = restore_file(record.module, record.object);
             if (!file->ops) fail("Cannot restore module file");
             process.files->replace(fd, std::move(description), record.close_on_exec);
@@ -269,9 +293,15 @@ void restore_files(Process_state &process, Fork_snapshot const &snapshot, Restor
                 fail("Invalid directory names");
             auto names = snapshot.names() + record.directory;
             file->path = names[0];
+            if (record.module != ~0u && !record.file_protocol) {
+                file->ops = restore_file(record.module, record.object, &file->path);
+                if (!file->ops) fail("Cannot restore module directory");
+            }
             file->entry_type = record.entry_type;
             for (unsigned j = 0; j < record.entries; ++j)
                 file->directory_entries.emplace_back(names[j + 1]);
+        } else if (record.file_protocol) {
+            // The module has restored the file. Attach its shared position below.
         } else if (record.kind == File_object::Kind::Console || record.kind == File_object::Kind::Input)
             file->console = L4::Cap<L4::Vcon>(record.object);
         else if (record.kind == File_object::Kind::Pipe_read || record.kind == File_object::Kind::Pipe_write) {

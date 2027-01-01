@@ -13,19 +13,45 @@ long module_proc_text(Thread_state &thread, std::string const &name, std::string
     return 0;
 }
 
-long module_stat(Thread_state &thread, std::string const &name, Linux_stat &stat)
+long module_stat(Thread_state &thread, std::string const &name, Linux_stat &stat, bool nofollow)
 {
     for (auto s = setups; s; s = s->next)
         if (s->stat)
-            if (long status = s->stat(thread, name, stat)) return status;
+            if (long status = s->stat(thread, name, stat, nofollow)) return status;
     return 0;
 }
 
-std::shared_ptr<File_ops> restore_file(unsigned module, l4_cap_idx_t cap)
+std::shared_ptr<File_ops> restore_file(unsigned module, l4_cap_idx_t cap, std::string const *directory)
 {
     for (auto s = setups; s; s = s->next)
-        if (s->index == module && s->restore_file) return s->restore_file(cap);
+        if (s->index == module && s->restore_file) return s->restore_file(cap, directory);
     return {};
+}
+
+bool accepts_scm_rights(uint32_t protocol)
+{
+    for (auto s = setups; s; s = s->next)
+        for (auto const &receiver : s->file_receivers)
+            if (receiver.protocol == protocol)
+                return receiver.scm_rights;
+    return false;
+}
+
+long receive_file(uint32_t protocol, File_description &file, l4_cap_idx_t cap, uint32_t pid)
+{
+    for (auto s = setups; s; s = s->next)
+        for (auto const &receiver : s->file_receivers)
+            if (receiver.protocol == protocol)
+                return receiver.receive(file, cap, pid);
+    return -EOPNOTSUPP;
+}
+
+long restore_mapping(uint32_t protocol, Memory_backing &backing, l4_cap_idx_t cap)
+{
+    for (auto s = setups; s; s = s->next)
+        if (s->file_protocol == protocol && s->restore_mapping)
+            return s->restore_mapping(backing, cap);
+    return -EOPNOTSUPP;
 }
 
 void register_setup(Guest_setup &setup)

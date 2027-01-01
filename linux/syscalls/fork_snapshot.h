@@ -28,7 +28,8 @@ struct Fd_record {
     uint64_t inode;
     uint32_t flags;
     int32_t alias = -1;
-    unsigned module = 0;
+    unsigned module = ~0u;
+    uint32_t file_protocol = 0;
     uint16_t directory = 0, entries = 0;
     uint8_t entry_type = 0;
     Socket_snapshot socket{};
@@ -53,6 +54,10 @@ struct Backing_record {
     size_t futex_slots;
     bool pooled = false;
     l4_cap_idx_t notification = L4_INVALID_CAP;
+    uint32_t mapping_protocol = 0;
+    l4_cap_idx_t reservation = L4_INVALID_CAP;
+    uint64_t code_inode = 0;
+    bool local = false;
 };
 struct Mapping_record {
     uintptr_t address;
@@ -65,6 +70,7 @@ struct Mapping_record {
     bool private_rom;
     uint16_t label_size;
     size_t file_base;
+    uint32_t local_count = 0;
 };
 struct Area_record {
     uintptr_t address;
@@ -97,6 +103,8 @@ struct Fork_snapshot {
     uint32_t umask;
     size_t file_cache_bytes;
     bool immutable_files;
+    bool same_files = false;
+    l4_cap_idx_t archive_index = L4_INVALID_CAP;
     bool vfork;
     Signal_actions signal_actions;
     Registers registers;

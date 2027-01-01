@@ -122,8 +122,15 @@ long resize(File_object &file, size_t size, L4::Cap<L4Re::Mem_alloc> memory, boo
     if ((size < old_size && (seals & Seal_shrink)) || (size > old_size && (seals & Seal_grow)))
         return -EPERM;
     // Dataspaceの容量変更APIがない。共有済みのcapを差し替えると他Taskの写像と乖離する。
-    if (backing.memfd_published)
-        return -EOPNOTSUPP;
+    if (backing.memfd_published) {
+        if (!backing.delegated_file) return -EOPNOTSUPP;
+        if (backing.read_only) return -EPERM;
+        if (size > backing.memfd_capacity) return -EFBIG;
+        if (size < old_size)
+            std::memset(file.data + size, 0, old_size - size);
+        __atomic_store_n(&header.length, size, __ATOMIC_RELEASE);
+        return 0;
+    }
     size_t required = capacity(size);
     if (required > backing.memfd_capacity || required < capacity(old_size)) {
         if (!memory.is_valid())
@@ -158,7 +165,8 @@ Memfd_header &memfd_header(Memory_backing const &backing)
 
 size_t memfd_size(Memory_backing const &backing)
 {
-    return std::min<uint64_t>(backing.size, __atomic_load_n(&memfd_header(backing).length, __ATOMIC_ACQUIRE));
+    size_t limit = backing.delegated_file ? backing.memfd_capacity : backing.size;
+    return std::min<uint64_t>(limit, __atomic_load_n(&memfd_header(backing).length, __ATOMIC_ACQUIRE));
 }
 
 bool memfd_writable(Memory_backing const &backing)
@@ -171,6 +179,25 @@ bool memfd_export_read_only(Memory_backing const &backing, bool inherit_mapping)
     // FUTURE_WRITEは既存のmappingを維持する。新規に渡すfdの実体にはWを付けない。
     uint32_t mask = Seal_write | (inherit_mapping ? 0 : Seal_future_write);
     return backing.read_only || (__atomic_load_n(&memfd_header(backing).seals, __ATOMIC_ACQUIRE) & mask);
+}
+
+// 空の出力ファイルも転送後に伸ばせるよう、初回の委譲前に実体を確保する。
+// 名前表・属性は送らず、このファイルだけを共有する。通常のmemfdには適用しない。
+constexpr size_t Shared_file_reserve = 4 * 1024 * 1024;
+
+long prepare_ram_transfer(File_object &file, L4::Cap<L4Re::Mem_alloc> memory)
+{
+    auto &backing = *file.shared_backing;
+    if (backing.memfd_published) return 0;
+    if (backing.memfd_capacity < Shared_file_reserve) {
+        long result = replace_storage(file, memory, Shared_file_reserve, memfd_size(backing));
+        if (result < 0) return result;
+    }
+    long result = publish_memfd(backing);
+    if (result < 0) return result;
+    backing.delegated_file = true;
+    memfd_header(backing).shared_capacity = backing.memfd_capacity;
+    return 0;
 }
 
 long publish_memfd(Memory_backing &backing)
@@ -329,7 +356,8 @@ long memfd_seal(File_description &file, uint64_t operation, uint64_t value)
 
 long restore_memfd_view(File_object &file, std::shared_ptr<Memory_backing> backing)
 {
-    long result = attach_view(backing->dataspace(), capacity(memfd_size(*backing)), file.data, !backing->read_only);
+    size_t bytes = backing->delegated_file ? backing->memfd_capacity : capacity(memfd_size(*backing));
+    long result = attach_view(backing->dataspace(), bytes, file.data, !backing->read_only);
     if (result < 0)
         return result;
     file.kind = File_object::Kind::Memfd;
@@ -347,8 +375,8 @@ std::shared_ptr<Memory_backing> import_memfd(L4Re::Util::Unique_cap<L4Re::Datasp
         return {};
     for (auto const &entry : memfds) {
         auto existing = entry.lock();
-        if (existing && same_dataspace(existing->shared_futex->page.cap.get(), control.get())) {
-            if (!same_dataspace(existing->dataspace(), data.get()))
+        if (existing && same_object(existing->shared_futex->page.cap.get(), control.get())) {
+            if (!same_object(existing->dataspace(), data.get()))
                 return {};
             if (existing->read_only == !writable)
                 return existing;
@@ -369,6 +397,13 @@ std::shared_ptr<Memory_backing> import_memfd(L4Re::Util::Unique_cap<L4Re::Datasp
     if (header.magic != Magic || !header.published || size > SIZE_MAX - Page_size + 1
         || backing->dataspace()->info(&stats) < 0 || capacity(size) > stats.size)
         return {};
+    const size_t limit = header.shared_capacity;
+    if (limit) {
+        if (limit != stats.size || limit > Mmap_large_end - Mmap_large_start || limit % Page_size)
+            return {};
+        backing->memfd_capacity = limit;
+        backing->delegated_file = true;
+    }
     backing->size = rounded(size);
     backing->memfd_published = true;
     futex.slots = Memfd_waiters;

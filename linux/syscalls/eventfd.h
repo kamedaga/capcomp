@@ -20,6 +20,10 @@ struct Event_fd {
     };
     Shared_futex event;
     Readiness_source readiness;
+    // ブロック中のローカル利用者と、Task 間で公開済みの待機表を区別する。
+    std::atomic<unsigned> sleepers{0};
+    std::atomic<bool> published{false};
+    long wait(Thread_state &thread, uint32_t expected);
     Counter &counter();
     void notify(uint32_t events = UINT32_MAX);
     long publish();

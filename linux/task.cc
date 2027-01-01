@@ -31,7 +31,7 @@ enum Native_cap_slot : l4_cap_idx_t {
     Parent_slot = 0x13000,
 };
 }
-bool same_dataspace(L4::Cap<L4Re::Dataspace> first, L4::Cap<L4Re::Dataspace> second)
+bool same_object(L4::Cap<void> first, L4::Cap<void> second)
 {
     auto task = L4Re::Env::env()->task();
     auto a = L4Re::Util::make_unique_cap<void>();
@@ -108,7 +108,7 @@ Native_task::~Native_task()
     family->mark_task_dead(pid);
     notify_socket_task_dead(family.get(), pid);
     for (auto const &file : inherited_files)
-        if (file.object->pipe)
+        if (file.object && file.object->pipe)
             file.object->pipe->readiness.notify();
 }
 

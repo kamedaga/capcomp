@@ -43,11 +43,16 @@
             Capcomp::Memory_backing::*;
             Capcomp::Local_dataspace::*;
             Capcomp::Guest_reservation::*;
+            Capcomp::prepare_executable*;
+            Capcomp::Map_request::*;
             Capcomp::change_mappings*;
             Capcomp::Readiness_source::*;
+            Capcomp::Readiness_wait::*;
             Capcomp::create_native_thread*;
             Capcomp::lock_state*;
             Capcomp::Process_guard::*;
+            Capcomp::Device_scope::*;
+            Capcomp::Files_guard::*;
             Capcomp::unlock_state*;
             Capcomp::Wait_queue::*;
             Capcomp::wait_state_change*;

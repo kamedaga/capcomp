@@ -1,10 +1,13 @@
 #pragma once
 
+#include "read_mostly.h"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
+#include <string>
 
 namespace Capcomp {
 constexpr size_t Max_fds = 32768;
@@ -19,9 +22,12 @@ struct File_description {
     File_description(File_description const &) = delete;
     File_description &operator=(File_description const &) = delete;
     std::shared_ptr<File_object> object;
+    std::mutex position_mutex;
     size_t offset = 0;
     uint32_t flags = 0;
     bool file_locked = false;
+    // open した bind mount を記録し、同じ inode への別経路を区別する。
+    std::unique_ptr<std::pair<std::string, std::string>> bind_mount;
     std::shared_ptr<Shared_offset> shared_offset;
     std::vector<std::weak_ptr<struct Epoll_watch>> epoll_watches;
     uint32_t pipe_owner = 0;
@@ -44,6 +50,10 @@ struct Fd_token {
 };
 
 struct Fd_table {
+    Fd_table() = default;
+    Fd_table(Fd_table const &other);
+    Fd_table &operator=(Fd_table const &) = delete;
+
     // 上限と確保済みの長さを分け、小さなプロセスに上限分を課さない。
     unsigned limit = 1024;
     std::vector<Fd_entry> const &entries() const { return slots; }
@@ -58,11 +68,10 @@ struct Fd_table {
     bool find_free_fds(unsigned *numbers, size_t count);
 
 
-    // 参照だけでは表を拡張しない。待機中に別スレッドがcloseしても記述を保持できる。
-    std::shared_ptr<File_description> share(uint64_t fd) const
-    {
-        return fd < slots.size() ? slots[fd].description : nullptr;
-    }
+    // 強参照の取得と照合は VFS ロックなしでも可能。get/entries は借用なので
+    // VFS ロック内だけで使う。複数 FD の予約から公開までの排他も VFS が担う。
+    std::shared_ptr<File_description> share(uint64_t fd) const;
+    bool refers_to(unsigned fd, struct File_ops const *ops) const;
 
     int find_free_fd(unsigned first = 0)
     {
@@ -70,8 +79,6 @@ struct Fd_table {
             ++first;
         if (first >= limit)
             return -EMFILE;
-        if (first >= slots.size())
-            slots.resize(first + 1);
         return first;
     }
 
@@ -80,6 +87,7 @@ struct Fd_table {
         return fd < slots.size() ? slots[fd].description.get() : nullptr;
     }
 private:
+    mutable Read_mostly_lock mutex;
     std::vector<Fd_entry> slots = std::vector<Fd_entry>(3);
     uint64_t next_generation = 1;
 };

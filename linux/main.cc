@@ -234,6 +234,7 @@ extern "C" int capcomp_main(int argc, char **argv)
     auto &process = *thread.process;
     auto &space = *process.address_space;
     initialize_guest(thread, options);
+    init_page_pool();
     setup_guest(thread, &options.environment);
     if (options.block_suspend)
         thread.suspend = {true, true, false};

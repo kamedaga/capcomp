@@ -8,9 +8,10 @@ import time
 from log import normalize
 
 CASES = {
+    "pool": ("pool",),
     "module": ("module",),
     "migration": ("placement", "migration"),
-    "all": ("dynamic", "files", "pthread", "db-full", "db-hide",
+    "all": ("dynamic", "files", "pthread", "quota", "db-full", "db-hide",
             "cap-ok", "no-out", "no-file", "low-mem", "no-mem", "no-proc", "lo-proc"),
     "dynamic": ("dynamic",),
     "bypass-dynamic": ("db-full", "db-hide"),
@@ -68,6 +69,17 @@ def validate(text, selected, work):
     require(sorted(results) == sorted((name, str(EXIT_STATUS.get(name, 0))) for name in expected),
             "Missing, failed, or unexpected guest tasks")
     require(DONE.findall(text) == [(str(len(expected)), "0")], "Incomplete suite")
+    if selected == "pool":
+        require("pool inheritance passed" in text and "pool teardown passed" in text and "pool passed" in text, "Incomplete pool tests")
+        require("pool residency passed" in text and "PASS: Shared mmap reservations" in text,
+                "Missing page residency or quota results")
+        require(text.count("pool cycles fork=") == 5 and "method=pool+moe-cow" in text,
+                "Missing fork timings or page pool inheritance")
+        for line in text.splitlines():
+            if "pool " in line and ("ns=" in line or "cycles" in line):
+                print(line)
+        print("PASS: private pages, parallel faults, inheritance, discard, and task teardown")
+        return
     if selected == "migration":
         require("sched online=f mode=place" in text, "Initial placement mode not enabled")
         require("placement masks pinned=2 flexible=2" in text, "Unexpected migration in placement mode")
@@ -95,13 +107,32 @@ def validate(text, selected, work):
         elif case == "files":
             require("PASS: File operations, private mappings, zeroing, partial protection, and unmapping." in actual,
                     "Resource operations failed")
+        elif case == "quota":
+            require("PASS: Shared mmap reservations and fork under 64 MiB." in actual,
+                    "Guest reservation checks were skipped")
         elif case == "pthread":
+            require("PASS: Split mapping offsets and private writes across fork." in actual,
+                    "Split mapping restore failed")
+            require("PASS: Concurrent clone publishes parent and child TIDs." in actual,
+                    "Concurrent clone failed")
             require("PASS: x87, MXCSR and XMM across syscall, signal return, fork and clone." in actual,
                     "Guest floating point state corrupted")
             require("PASS: GS across syscalls, thread switches and fork." in actual, "Guest GS corrupted")
             require("PASS: Signal interruption and fork during Unix socket read." in actual,
                     "Socket wait across process control failed")
             require("PASS: Concurrent Unix socket streams and EOF." in actual, "Unix stream concurrency failed")
+            require("PASS: Private futex compare, requeue and bitset wake." in actual,
+                    "Private futex requeue failed")
+            require("PASS: Signal and fork during requeued private futex wait." in actual,
+                    "Interrupting a requeued futex failed")
+            require("PASS: Blocking eventfd reader and saturated writer across fork." in actual,
+                    "Blocking eventfd fork failed")
+            require("PASS: Poll timer rearm and alias notification." in actual,
+                    "Poll subscription failed")
+            require("PASS: Concurrent epoll one-shot delivery and descriptor reuse." in actual,
+                    "Concurrent epoll delivery failed")
+            require("PASS: Concurrent ioctl, clock_nanosleep and mprotect made progress." in actual,
+                    "Mapping readers did not make progress")
             require("PASS: Concurrent noreplace and mprotect against fixed replacement." in actual,
                     "Competing mmap and mprotect failed")
             require("PASS: Concurrent guest access, mprotect, munmap and fixed remap." in actual,
@@ -146,6 +177,11 @@ def validate(text, selected, work):
             require("name=linux_stdin rights=4" in diagnostic, "Expected a read-only input capability")
         else:
             require(actual == (work / f"{case}.native.out").read_text(), f"Native output mismatch: {case}")
+        if case == "ex-ok":
+            # exec-code.bin has one syscall per range. Scan both in the parent,
+            # then only the different offset after each of the two execs.
+            require(diagnostic.count("Scan: candidates=1 accepted=1 covered=0") == 4,
+                    "Unexpected executable mapping reuse across exec")
         print(f"PASS: {case}")
 
 

@@ -21,7 +21,8 @@ class Native_view {
 public:
     unsigned char *data = nullptr;
     ~Native_view() { close(); }
-    long open(L4::Cap<L4Re::Dataspace> cap, size_t offset, size_t size, L4Re::Rm::Flags flags)
+    long open(L4::Cap<L4Re::Dataspace> cap, size_t offset, size_t size,
+              L4Re::Rm::Flags flags, bool read_first = false)
     {
         if (!size)
             return 0;
@@ -30,7 +31,10 @@ public:
             L4::Ipc::make_cap(cap, flags & L4Re::Rm::F::W ? L4_CAP_FPAGE_RW : L4_CAP_FPAGE_R), offset);
         if (result < 0)
             return result;
-        return cap->map_region(offset, L4Re::Dataspace::Flags(flags.raw & L4Re::Rm::F::RWX),
+        // CoWの走査では読み取りだけ先に写像する。書換え時はRMが該当ページの
+        // 書込みフォールトを処理し、公開前にこの一時写像を丸ごと解除する。
+        auto rights = read_first ? L4Re::Rm::Flags(L4Re::Rm::F::R) : flags;
+        return cap->map_region(offset, L4Re::Dataspace::Flags(rights.raw & L4Re::Rm::F::RWX),
                               reinterpret_cast<uintptr_t>(data), reinterpret_cast<uintptr_t>(data) + size);
     }
     void close()
@@ -59,6 +63,7 @@ long detach_mapping(Address_space &space, Guest_mapping const &span)
 {
     if (!span.flags || !span.size)
         return 0;
+    if (span.backing->local) return span.backing->local->detach(span.address, span.size);
     if (span.backing->direct_page) {
         Vm_timer timer(space.vm_profile.direct_unmap);
         return revoke(span.address, L4_FPAGE_RWX);
@@ -82,6 +87,22 @@ void restore(Address_space &space, std::vector<Guest_mapping> const &detached)
             fail("Cannot restore a guest mapping after rollback");
 }
 
+long reserve_bytes(size_t bytes, Reservation &out)
+{
+    auto ledger = L4Re::Env::env()->get_cap<L4::Factory>("linux_commit");
+    if (!ledger.is_valid())
+        return 0;
+    auto token = L4Re::Util::make_unique_cap<L4::Factory>();
+    if (!token.is_valid())
+        return -L4_ENOMEM;
+    long rc = l4_error(ledger->create(token.get()) << l4_mword_t(bytes) << "allow=");
+    if (rc >= 0) {
+        out = std::make_shared<Commit_charge>();
+        out->token = std::move(token);
+    }
+    return rc;
+}
+
 long allocate_dataspace(size_t size, L4::Cap<L4Re::Mem_alloc> memory,
                         L4Re::Util::Unique_cap<L4Re::Dataspace> &cap, size_t initial = SIZE_MAX)
 {
@@ -91,6 +112,36 @@ long allocate_dataspace(size_t size, L4::Cap<L4Re::Mem_alloc> memory,
     long result = memory->alloc(size, cap.get());
     return result < 0 ? result : cap->allocate(0, std::min(size, initial));
 }
+}
+
+static long reserve_batch(std::weak_ptr<Commit_charge> &current, size_t unit,
+                          size_t bytes, Reservation &charge)
+{
+    // fork前から残っている未配布分は、親のみが後続の写像に使える。
+    // 子は予約への参照だけを受け取り、プールを引き継がない。
+    auto batch = current.lock();
+    if (batch && batch->available >= bytes) {
+        batch->available -= bytes;
+        charge = std::move(batch);
+        return 0;
+    }
+
+    if (bytes >= unit)
+        return reserve_bytes(bytes, charge);
+    long rc = reserve_bytes(unit, charge);
+    if (rc == -L4_ENOMEM || rc == -L4_ENOSPC)
+        return reserve_bytes(bytes, charge);
+    if (rc >= 0 && charge) {
+        charge->available = unit - bytes;
+        current = charge;
+    }
+    return rc;
+}
+
+long Memory_slab::reserve(size_t bytes, Reservation &charge)
+{
+    size_t unit = std::min(size, sparse() ? 2 * Small_bytes : Small_bytes);
+    return reserve_batch(current, unit, bytes, charge);
 }
 
 bool Memory_slab::take(size_t bytes, size_t &offset)
@@ -145,6 +196,9 @@ bool Memory_slab::empty() const
 
 Memory_backing::~Memory_backing()
 {
+    // fork後の部分解放では別Taskがまだ同じ予約を使っている可能性がある。
+    if (reservation && !reservation->inherited)
+        reservation->available += size;
     // 継承した実体には再利用用のbitmapがない。最後の参照とともに解放する。
     if (!slab || slab->pool.expired())
         return;
@@ -286,12 +340,40 @@ long Memory_backing::create(size_t bytes, L4::Cap<L4Re::Mem_alloc> memory,
         *reused = false;
     if (!size)
         return 0;
+    // linux_pool は匿名の私有写像だけに使う。linux_commit による予約は独立している。
+    bool private_anon = pool && !file && !source_size;
+    if (private_anon && use_page_pool(size)) {
+        long rc = reserve_batch(pool->private_charge, Memory_slab::Small_bytes, size, reservation);
+        if (rc < 0) return rc;
+        local = std::make_unique<Local_pages>(size);
+        return 0;
+    }
+    if (private_anon && size > Dataspace_pool::Max_allocation) {
+        long rc = reserve_bytes(size, reservation);
+        if (rc < 0)
+            return rc;
+        if (reservation) {
+            L4Re::Mem_alloc::Stats stats{};
+            rc = memory->info(stats);
+            if (rc < 0 || stats.quota_used > stats.quota || size > stats.quota - stats.quota_used)
+                return rc < 0 ? rc : -L4_ENOMEM;
+            cap = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
+            if (!cap.is_valid())
+                return -L4_ENOMEM;
+            return memory->alloc(size, cap.get());
+        }
+    }
     // ITASは同じDataspaceの複数区間に1つのcapを使う。小さなDSOの区間を
     // slabにまとめ、ファイルもRM経由でCoWのページフォルトを処理できるようにする。
     if (pool) {
         long result = pool->take(*this, memory, from_pool, parallel);
         if (result < 0)
             return result;
+    }
+    if (private_anon && size <= Dataspace_pool::Max_allocation) {
+        long rc = slab ? slab->reserve(size, reservation) : reserve_bytes(size, reservation);
+        if (rc < 0)
+            return rc;
     }
     if (slab && !source_size && slab->clean_free_pages) {
         if (reused)
@@ -374,11 +456,24 @@ Guest_reservation::~Guest_reservation()
         fail("Cannot release the guest address reservation");
 }
 
+// CoWやclearで直接写像が無効になる前に、次のfaultをRMで処理できるようにする。
+long register_direct_page(Address_space &space, Guest_mapping const &span)
+{
+    if (!span.backing->direct_page)
+        return 0;
+    long result = attach_mapping(space, span, true);
+    if (result >= 0)
+        span.backing->direct_page = false;
+    return result;
+}
+
 long attach_mapping(Address_space &space, Guest_mapping const &span, bool for_fork)
 {
     size_t size = span.mapped_size();
     if (!span.flags || !size)
         return 0;
+    if (span.backing->local)
+        return span.backing->local->attach(span.address, span.offset, size, span.flags);
     L4Re::Rm::Flags flags = L4Re::Rm::F::In_area | L4Re::Rm::F::No_eager_map;
     if (span.flags & PF_R)
         flags |= L4Re::Rm::F::R;
@@ -415,10 +510,8 @@ long attach_mapping(Address_space &space, Guest_mapping const &span, bool for_fo
     // MAP_PRIVATEの実体と実行コードの準備はattach前に完了している。
     if (span.backing->file && size >= Large_file_mapping && !(span.flags & PF_X) && !span.locked)
         return 0;
-    // 小さいファイルや実行領域、書込み可能な複数ページのslabは先取りする。
-    if (!span.backing->file && !span.backing->externally_shared
-        && !(span.backing->slab && size > Page_size && (span.flags & PF_W)))
-        return 0;
+    // 必要なページだけをRMフォールトで供給する。
+    return 0;
     Vm_timer timer(profile.eager_map);
     result = cap->map_region(offset, L4Re::Dataspace::Flags(flags.raw & L4Re::Rm::F::RWX),
                              address, address + size);
@@ -431,9 +524,22 @@ long copy_private_mapping(Address_space &space, Guest_mapping &span, bool parall
 {
     size_t size = span.mapped_size();
     auto copy = std::make_shared<Memory_backing>();
+    if (span.backing->local) {
+        long rc = copy->create(size, space.memory);
+        if (rc < 0) return rc;
+        Native_view target;
+        rc = target.open(copy->dataspace(), 0, size, L4Re::Rm::F::RW);
+        if (rc < 0) return rc;
+        rc = span.backing->local->copy(target.data, span.offset, size);
+        if (rc < 0) return rc;
+        span.file_base += span.offset;
+        span.backing = std::move(copy);
+        span.offset = 0;
+        return 0;
+    }
     auto source_cap = span.backing->dataspace();
     size_t offset = span.backing->pool_offset + span.offset;
-    bool file_cow = span.private_rom && (span.flags & PF_W)
+    bool file_cow = span.private_rom && (span.flags & (PF_W | PF_X))
         && copy->try_file_cow(space.memory, source_cap, offset, size, parallel);
     if (!file_cow) {
         // mprotectが後で失敗しても、元のRW/Rの内容を変更しないよう準備用コピーへ書換える。
@@ -466,7 +572,7 @@ long copy_private_mapping(Address_space &space, Guest_mapping &span, bool parall
 }
 
 long prepare_executable(Address_space &space, Guest_mapping &span, bool unpublished, bool parallel,
-                        size_t code_start)
+                        size_t code_start, Code_policy policy)
 {
     if (!(span.flags & PF_X) || span.prepared)
         return 0;
@@ -475,18 +581,19 @@ long prepare_executable(Address_space &space, Guest_mapping &span, bool unpublis
         span.prepared = true;
         return 0;
     }
-    if (!unpublished) {
+    if (!unpublished || span.backing->local) {
         long result = copy_private_mapping(space, span, parallel);
         if (result < 0)
             return result;
     }
     long result = prepare_pages(parallel, [&]() -> long {
         Native_view target;
+        auto access = policy == Code_policy::Verify_only ? L4Re::Rm::F::R : L4Re::Rm::F::RW;
         long result = target.open(span.backing->dataspace(), span.backing->pool_offset + span.offset,
-                                  size, L4Re::Rm::F::RW);
+                                  size, access, span.backing->cow);
         if (result < 0) return result;
         if (code_start >= size) return -ENOEXEC;
-        return rewrite_syscalls(target.data + code_start, size - code_start);
+        return rewrite_syscalls(target.data + code_start, size - code_start, policy);
     });
     if (result >= 0)
         span.prepared = true;
@@ -519,6 +626,11 @@ void reclaim_unreferenced_pages(Memory_backing const &backing,
             continue;
         }
         // 写像変更の成功後だけ回収し、失敗時の復旧に必要な内容は壊さない。
+        if (backing.local) {
+            backing.local->discard(cursor, next - cursor);
+            cursor = next;
+            continue;
+        }
         long result = backing.dataspace()->clear(backing.pool_offset + cursor, next - cursor);
         if (result < 0) {
             std::fprintf(stderr, "[capcomp-memory] Cannot reclaim replaced pages (error=%ld)\n", result);
@@ -534,7 +646,7 @@ void reclaim_replaced_pages(std::vector<Guest_mapping> const &old,
 {
     for (auto const &span : old) {
         auto const &backing = span.backing;
-        if (!backing->file || (backing->slab && !backing->slab->sparse())
+        if ((!backing->file && !backing->local) || (backing->slab && !backing->slab->sparse())
             || backing->externally_shared
             || span.end() <= address || span.address >= address + size)
             continue;
@@ -594,10 +706,9 @@ long change_mappings(Address_space &space, uintptr_t address, size_t size,
             return -L4_ENOMEM;
         detached.reserve(edit.last - edit.first);
         attached.reserve(edit.next.size());
-        if (reclaim_replaced)
-            for (size_t i = edit.first; i < edit.last; ++i)
-                if (current[i].backing->file)
-                    removed.push_back(current[i]);
+        for (size_t i = edit.first; i < edit.last; ++i)
+            if ((reclaim_replaced && current[i].backing->file) || current[i].backing->local)
+                removed.push_back(current[i]);
     }
     for (size_t i = edit.first; i < edit.last; ++i) {
         auto const &span = current[i];
@@ -639,6 +750,28 @@ long change_mappings(Address_space &space, uintptr_t address, size_t size,
 }
 
 Address_space::~Address_space()
+{
+    release_mappings();
+}
+
+// fork 子の全スレッドと子孫が停止した後は、親が Task と専用 RM を破棄する。
+// アリーナを再利用しないので、区間ごとの detach と slab の再利用処理は不要。
+// 各 backing のデストラクタは通し、外部 FS の共有写像などは通常どおり閉じる。
+void Address_space::retire_task()
+{
+    mmap_area.owns_native_area = false;
+    upper32.owns_native_area = false;
+    large_mmap_area.owns_native_area = false;
+    for (auto &area : elf_areas)
+        area->owns_native_area = false;
+    memory_pool.retire();
+    for (auto const &span : mappings.spans)
+        if (span.backing->local && detach_mapping(*this, span) < 0)
+            fail("Cannot retire pool mapping");
+    mappings.spans.clear();
+}
+
+void Address_space::release_mappings()
 {
     // 実体capの解放や予約解除より先に、native pagerに残る写像を取り除く。
     for (auto const &span : mappings.spans) {

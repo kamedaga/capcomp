@@ -90,6 +90,7 @@ long timer_call(Thread_state &thread, Registers const &r)
     if (get) return 0;
     timer.deadline = deadline;
     timer.interval = setting.interval.ns();
+    timer.readiness.wake_pollers();
     // まだ満了していなくても、新しい期限でepoll_waitの待ち時間を計算し直す。
     for (auto const &entry : file->epoll_watches)
         if (auto watch = entry.lock())

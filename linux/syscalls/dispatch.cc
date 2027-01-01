@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/mman.h>
 
 namespace Capcomp {
 
@@ -39,6 +40,13 @@ long write_file(Thread_state &thread, Registers const &r)
     auto description = thread.files->share(uint32_t(r.rdi));
     if (!description)
         return -EBADF;
+    if (description->object->eventfd) {
+        Io_vector vector{r.rsi, r.rdx};
+        return transfer_eventfd(thread, *description, &vector, 1, r.rdx, true);
+    }
+    enter_state(State_domain::Files);
+    if (description->object->netlink)
+        return netlink_io(thread, r, description->object->netlink);
     if (description->object->ops)
         return description->object->ops->write(thread, r);
     auto kind = description->object->kind;
@@ -62,10 +70,6 @@ long write_file(Thread_state &thread, Registers const &r)
     }
     if (kind == File_object::Kind::Null)
         return (description->flags & O_ACCMODE) == O_RDONLY ? -EBADF : long(std::min<uint64_t>(r.rdx, 0x7ffff000));
-    if (kind == File_object::Kind::Eventfd) {
-        Io_vector vector{r.rsi, r.rdx};
-        return transfer_eventfd(thread, *description, &vector, 1, r.rdx, true);
-    }
     if (!description->object->terminal && kind != File_object::Kind::Console && kind != File_object::Kind::Pipe_write
         && kind != File_object::Kind::Temporary && kind != File_object::Kind::Socket && kind != File_object::Kind::Memfd)
         return -EBADF;
@@ -201,11 +205,12 @@ static long read_clock(Thread_state &thread, Registers const &r)
     auto &space = *thread.process->address_space;
     // ScudoはMONOTONIC_COARSEの時刻0を解放済み（ゼロ化済み）の印に使う。
     // 粗い時計は通常の時計で代用し、サスペンドのない環境ではBOOTTIMEも単調時計に合わせる。
-    constexpr unsigned Realtime_coarse = 5, Monotonic_coarse = 6, Boottime = 7;
+    constexpr unsigned Monotonic_raw = 4, Realtime_coarse = 5, Monotonic_coarse = 6, Boottime = 7;
     auto clock = r.rdi;
     if (clock == Realtime_coarse)
         clock = CLOCK_REALTIME;
-    if (clock == Monotonic_coarse || clock == Boottime)
+    // KIP の時計は時刻合わせによる周波数補正を受けない。
+    if (clock == Monotonic_raw || clock == Monotonic_coarse || clock == Boottime)
         clock = CLOCK_MONOTONIC;
     constexpr unsigned Thread_cpu = 3;
     if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC && clock != Thread_cpu)
@@ -224,7 +229,7 @@ static long read_clock(Thread_state &thread, Registers const &r)
         return -EIO;
     }
     static_assert(sizeof(now) == 16);
-    Guest_access access(space, Guest_access::Mode::Short_copy);
+    Guest_access access(space);
     return access.store(r.rsi, now) ? 0 : -EFAULT;
 }
 
@@ -233,7 +238,7 @@ static long read_timeval(Address_space const &space, Registers const &r)
     timespec now;
     if (clock_gettime(CLOCK_REALTIME, &now))
         return -EIO;
-    Guest_access access(space, Guest_access::Mode::Short_copy);
+    Guest_access access(space);
     auto tv = r.rdi ? access.output(r.rdi, 16) : nullptr;
     auto tz = r.rsi ? access.output(r.rsi, 8) : nullptr;
     if ((r.rdi && !tv) || (r.rsi && !tz))
@@ -343,13 +348,17 @@ static long scheduler_call(Thread_state &thread, Registers const &r)
     return sizeof(mask);
 }
 
-static Syscall overrides[512];
+struct Override {
+    Syscall call = nullptr;
+    State_domain state = State_domain::Both;
+};
+static Override overrides[512];
 
 bool try_read_time(Thread_state &thread, Registers &r)
 {
     // filterは当該スレッドだけが設定し、設定後の命令列は不変。
     // 禁止された呼出しの処理は通常のdispatch_syscallに一元化する。
-    if ((r.rax != 228 && r.rax != 96) || overrides[r.rax]
+    if ((r.rax != 228 && r.rax != 96) || overrides[r.rax].call
         || !__atomic_load_n(&thread.time_entry_enabled, __ATOMIC_ACQUIRE)
         || thread.execution.page_fault || (thread.filter && !permits(*thread.filter, r)))
         return false;
@@ -359,45 +368,15 @@ bool try_read_time(Thread_state &thread, Registers &r)
     return true;
 }
 
-void register_syscall(unsigned number, Syscall handler)
+void register_syscall(unsigned number, Syscall handler, State_domain state)
 {
-    if (number >= std::size(overrides) || !handler || overrides[number])
+    if (number >= std::size(overrides) || !handler || overrides[number].call)
         fail("Invalid or duplicate syscall override", number);
-    overrides[number] = handler;
+    if (state != State_domain::Both && state != State_domain::Files && state != State_domain::Running)
+        fail("Invalid syscall state", number);
+    overrides[number] = {handler, state};
     if (number == 39) override_getpid = true;
     if (number == 186) override_gettid = true;
-}
-
-// 共有状態に応じて取得するロックを選ぶ。未分類の拡張、資格情報の変更、
-// FDを伴うシグナル処理、写像変更とプロセスの生成・破棄は両方で直列化する。
-State_domain syscall_domain(Registers const &r)
-{
-    switch (r.rax) {
-    case 24: case 35: case 230: // yield, sleep
-    case 27: case 63: case 96: case 228: case 318: // mincore, uname, clocks, random
-    case 39: case 110: case 186: case 218: // pid, tid
-    case 102: case 104: case 107: case 108: case 115: case 118: case 120: // ID参照
-    case 146: case 147: case 158:
-        return State_domain::Process;
-    case 202: // 共有futexはファイルのbackingを参照する。
-        return r.rsi & 128 ? State_domain::Process : State_domain::Both;
-    case 0: case 1: case 19: case 20: // read, write, readv, writev
-    case 43: case 44: case 45: case 46: case 47: case 48: case 49: case 50:
-    case 51: case 52: case 54: case 55: case 288: // socket I/O
-    case 232: case 7: // epoll_wait, poll（mask変更は両方で行う）
-    case 2: case 257: case 3: // open, openat, close
-    case 4: case 5: case 6: case 262: case 332: case 137: case 138: // stat
-    case 16: // ioctl（端末の操作はProcessも使う）
-    case 8: case 17: case 21: case 269: // seek, pread, access
-    case 32: case 33: case 292: case 72: // dup, fcntl
-    case 79: case 80: case 89: case 267: case 217: // directories, links
-    case 213: case 291: case 233: // epoll_create, epoll_ctl
-    case 284: case 290: case 319: // eventfd, memfd_create
-    case 321: // BPF
-        return State_domain::Files;
-    default:
-        return State_domain::Both;
-    }
 }
 
 long dispatch_syscall(Registers &r, Thread_state &thread)
@@ -410,33 +389,20 @@ long dispatch_syscall(Registers &r, Thread_state &thread)
         exit_thread(thread, 128 + 31, true);
         return -EPERM;
     }
-    if (r.rax < std::size(overrides) && overrides[r.rax])
-        return overrides[r.rax](thread, r);
+    if (r.rax < std::size(overrides) && overrides[r.rax].call) {
+        auto &operation = overrides[r.rax];
+        enter_state(operation.state);
+        return operation.call(thread, r);
+    }
     return linux_syscall(thread, r);
 }
 
-long linux_syscall(Thread_state &thread, Registers &r)
+static long control_call(Thread_state &thread, Registers &r)
 {
+    lock_both_domains();
     auto &space = *thread.process->address_space;
     auto &counters = thread.counters;
-    if (r.rax <= 1 || r.rax == 19 || r.rax == 20 || (r.rax >= 42 && r.rax <= 55 && r.rax != 53) || r.rax == 288) {
-        auto file = thread.files->get(r.rdi);
-        if (file && file->object->netlink) return netlink_io(thread, r, file->object->netlink);
-        if (file && file->object->ops && r.rax >= 42) {
-            auto ops = file->object->ops;
-            return ops->socket_call(thread, r);
-        }
-    }
     switch (r.rax) {
-    case 63: { // uname
-        static constexpr char names[6][65] = {"Linux", "capcomp", "6.1.0-capcomp", "#1", "x86_64", "(none)"};
-        if (!space.writable(r.rdi, sizeof(names)))
-            return -EFAULT;
-        std::memcpy(reinterpret_cast<void *>(r.rdi), names, sizeof(names));
-        return 0;
-    }
-    case 27: // mincore
-        return with_guest_memory(space, [&](auto &access) { return memory_residency(space, access, r); });
     case 28: // madvise
         return advise_memory(thread, r);
     case 149: // mlock
@@ -475,20 +441,13 @@ long linux_syscall(Thread_state &thread, Registers &r)
         std::memcpy(reinterpret_cast<void *>(r.rsi), limits, sizeof(limits));
         return 0;
     }
-    case 54: // setsockopt
-    case 55: // getsockopt
-        return unix_socket_option(thread, r);
     case 125: case 126: // capget, capset
-    case 102: case 104: // getuid, getgid
-    case 107: case 108: // geteuid, getegid
     case 105: case 106: // setuid, setgid
     case 113: case 114: // setreuid, setregid
-    case 115: case 116: // getgroups, setgroups
-    case 117: case 118: // setresuid, getresuid
-    case 119: case 120: // setresgid, getresgid
+    case 116: // setgroups
+    case 117: // setresuid
+    case 119: // setresgid
         return identity_call(thread, r);
-    case 39: // getpid
-        return thread.process->pid;
     case 56: // clone
     case 57: // fork
     case 58: // vfork
@@ -502,18 +461,101 @@ long linux_syscall(Thread_state &thread, Registers &r)
     case 200: // tkill
     case 234: // tgkill
         return send_signal(thread, r);
-    case 7: // poll
-    case 271: // ppoll
-        return poll_files(thread, r);
-    case 35: // nanosleep
-    case 230: // clock_nanosleep
-        return sleep_call(thread, r);
     case 109: // setpgid
     case 111: // getpgrp
     case 112: // setsid
     case 121: // getpgid
     case 124: // getsid
         return process_group_call(thread, r);
+    case 247: // waitid
+        ++counters.waitids;
+        return wait_child_id(thread, r);
+    case 13: // rt_sigaction
+    case 14: // rt_sigprocmask
+    case 34: // pause
+    case 127: // rt_sigpending
+    case 128: // rt_sigtimedwait
+    case 130: // rt_sigsuspend
+    case 131: // sigaltstack
+        ++counters.signals;
+        return signal_call(thread, r);
+    case 15: // rt_sigreturn
+        ++counters.signals;
+        return restore_signal(thread, r);
+    case 77: // ftruncate
+        return truncate_memfd(thread, r);
+    case 18: { // pwrite64
+        auto file = thread.files->get(uint32_t(r.rdi));
+        if (!file)
+            return -EBADF;
+        if (file->object->kind == File_object::Kind::Eventfd)
+            return -ESPIPE;
+        if (file->object->kind != File_object::Kind::Memfd)
+            return -EOPNOTSUPP;
+        if (r.r10 > INT64_MAX || r.rdx > LONG_MAX)
+            return -EINVAL;
+        if (r.rdx && !space.readable(r.rsi, r.rdx))
+            return -EFAULT;
+        Io_vector vector{r.rsi, r.rdx};
+        size_t position = r.r10;
+        return transfer_memfd(thread, *file, &vector, 1, r.rdx, true, &position);
+    }
+    case 324: // membarrier
+        return memory_barrier(space, r);
+    case 140: // getpriority(PRIO_PROCESS)
+    case 141: // setpriority(PRIO_PROCESS)
+    case 142: // sched_setparam
+    case 144: // sched_setscheduler
+    case 143: // sched_getparam
+    case 145: // sched_getscheduler
+    case 204: // sched_getaffinity
+        return scheduler_call(thread, r);
+    case 25: // mremap
+        return remap_memory(thread, r);
+    case 157: // prctl
+        return process_control(thread, r);
+    case 60: // exit
+    case 231: // exit_group
+        exit_thread(thread, r.rdi & 255, r.rax == 231);
+        return 0;
+    default:
+        // Linux番号をそのままFiascoへ渡すと、全く別のカーネル操作になる。
+        // 配布済みバイナリの失敗原因を特定できるよう、未対応番号の初回だけを診断へ残す。
+        if (r.rax < 512) {
+            static unsigned char logged[512 / 8]{};
+            unsigned char mask = static_cast<unsigned char>(1U << (r.rax & 7));
+            if (!(__atomic_fetch_or(&logged[r.rax >> 3], mask, __ATOMIC_RELAXED) & mask))
+                std::printf("[linux-comp] Unsupported Linux syscall: number=%llu\n",
+                            static_cast<unsigned long long>(r.rax));
+        } else {
+            std::printf("[linux-comp] Unsupported Linux syscall: number=%llu\n",
+                        static_cast<unsigned long long>(r.rax));
+        }
+        return -ENOSYS;
+    }
+}
+
+static long file_call(Thread_state &thread, Registers &r)
+{
+    enter_state(State_domain::Files);
+    auto &counters = thread.counters;
+    if (r.rax == 19 || r.rax == 20 || (r.rax >= 42 && r.rax <= 55 && r.rax != 53) || r.rax == 288) {
+        auto file = thread.files->get(r.rdi);
+        if (file && file->object->netlink) return netlink_io(thread, r, file->object->netlink);
+        // Socket writev/readv preserve datagram boundaries, including Netlink.
+        if (file && file->object->ops &&
+            (r.rax >= 42 || (file->object->ops->mode() & 0170000) == 0140000)) {
+            auto ops = file->object->ops;
+            return ops->socket_call(thread, r);
+        }
+    }
+    switch (r.rax) {
+    case 7: // poll
+    case 271: // ppoll
+        return poll_files(thread, r);
+    case 54: // setsockopt
+    case 55: // getsockopt
+        return unix_socket_option(thread, r);
     case 73: { // flock
         if (!thread.files->get(r.rdi)) return -EBADF;
         auto file = thread.files->share(unsigned(r.rdi));
@@ -566,33 +608,6 @@ long linux_syscall(Thread_state &thread, Registers &r)
         return current_directory(thread, r);
     case 80: // chdir
         return change_directory(thread, r);
-    case 247: // waitid
-        ++counters.waitids;
-        return wait_child_id(thread, r);
-    case 13: // rt_sigaction
-    case 14: // rt_sigprocmask
-    case 34: // pause
-    case 127: // rt_sigpending
-    case 128: // rt_sigtimedwait
-    case 130: // rt_sigsuspend
-    case 131: // sigaltstack
-        ++counters.signals;
-        return signal_call(thread, r);
-    case 15: // rt_sigreturn
-        ++counters.signals;
-        return restore_signal(thread, r);
-    case 202: // futex
-        ++counters.futexes;
-        return futex_call(thread, r);
-    case 24: // sched_yield
-        unlock_state();
-        sched_yield();
-        lock_state();
-        return 0;
-    case 228: // clock_gettime
-        return read_clock(thread, r);
-    case 96: // gettimeofday
-        return read_timeval(space, r);
     case 217: // getdents64
         return read_directory(thread, r);
     case 213: // epoll_create
@@ -600,9 +615,6 @@ long linux_syscall(Thread_state &thread, Registers &r)
         return create_epoll(thread, r);
     case 233: // epoll_ctl
         return control_epoll(thread, r);
-    case 232: // epoll_wait
-    case 281: // epoll_pwait
-        return wait_epoll(thread, r);
     case 253: // inotify_init
     case 254: // inotify_add_watch
     case 255: // inotify_rm_watch
@@ -617,59 +629,11 @@ long linux_syscall(Thread_state &thread, Registers &r)
         return create_eventfd(thread, r);
     case 319: // memfd_create
         return create_memfd(thread, r);
-    case 77: // ftruncate
-        return truncate_memfd(thread, r);
-    case 18: { // pwrite64
-        auto file = thread.files->get(uint32_t(r.rdi));
-        if (!file)
-            return -EBADF;
-        if (file->object->kind == File_object::Kind::Eventfd)
-            return -ESPIPE;
-        if (file->object->kind != File_object::Kind::Memfd)
-            return -EOPNOTSUPP;
-        if (r.r10 > INT64_MAX || r.rdx > LONG_MAX)
-            return -EINVAL;
-        if (r.rdx && !space.readable(r.rsi, r.rdx))
-            return -EFAULT;
-        Io_vector vector{r.rsi, r.rdx};
-        size_t position = r.r10;
-        return transfer_memfd(thread, *file, &vector, 1, r.rdx, true, &position);
-    }
-    case 318: // getrandom
-        return with_guest_memory(space, [&](auto &access) { return read_random(access, r); });
-    case 323: // userfaultfd
-        // ゲストへのページフォールト委譲は提供しない。ARTは通常のGCへ切り替える。
-        return -EOPNOTSUPP;
-    case 324: // membarrier
-        return memory_barrier(space, r);
-    case 146: // sched_get_priority_max
-    case 147: // sched_get_priority_min
-        switch (int(r.rdi)) {
-        case 1: case 2: return r.rax == 146 ? 99 : 1;
-        case 0: case 3: case 5: case 6: return 0;
-        default: return -EINVAL;
-        }
-    case 140: // getpriority(PRIO_PROCESS)
-    case 141: // setpriority(PRIO_PROCESS)
-    case 142: // sched_setparam
-    case 144: // sched_setscheduler
-    case 143: // sched_getparam
-    case 145: // sched_getscheduler
-    case 204: // sched_getaffinity
-        return scheduler_call(thread, r);
-    case 110: // getppid
-        return parent_pid(*thread.process);
     case 95: { // umask
         uint32_t old = thread.filesystem->umask;
         thread.filesystem->umask = r.rdi & 0777;
         return old;
     }
-    case 0: // read
-        ++counters.reads;
-        return read_file(thread, r);
-    case 1: // write
-        ++counters.writes;
-        return write_file(thread, r);
     case 2: // open
     case 257: // openat
         return open_file(thread, r);
@@ -697,34 +661,6 @@ long linux_syscall(Thread_state &thread, Registers &r)
     case 8: // lseek
         ++counters.seeks;
         return seek_file(thread, r);
-    case 25: // mremap
-        return remap_memory(thread, r);
-    case 9: // mmap
-        ++counters.mmaps;
-        return map_memory(thread, r);
-    case 26: // msync
-        return sync_memory(thread, r);
-    case 10: // mprotect
-        ++counters.mprotects;
-        return protect_memory(thread, r);
-    case 11: // munmap
-        ++counters.munmaps;
-        return unmap_memory(thread, r);
-    case 16: { // ioctl
-        ++counters.ioctls;
-        // muslのioctlは符号付きintを渡す。Linuxのcmdは下位32ビット。
-        auto args = r;
-        args.rsi = uint32_t(r.rsi);
-        auto file = thread.files->get(uint32_t(r.rdi));
-        if (file && file->object->ops)
-            return file->object->ops->ioctl(thread, args);
-        if (file && file->object->evdev)
-            return file->object->evdev->ioctl(thread, args);
-        if (file && file->object->drm)
-            return drm_ioctl(thread, args);
-        Process_guard guard;
-        return terminal_ioctl(thread, args);
-    }
     case 17: // pread64
         ++counters.preads;
         return pread_file(thread, r);
@@ -737,24 +673,13 @@ long linux_syscall(Thread_state &thread, Registers &r)
     case 89: // readlink
     case 267: // readlinkat
         return read_link(thread, r);
-    case 157: // prctl
-        return process_control(thread, r);
-    case 158: // arch_prctl
-        ++counters.arch_prctls;
-        return arch_prctl(thread, r);
-    case 186: // gettid
-        // LinuxのTIDはnativeのCapability selectorやpthread識別子とは別物。
-        return thread.tid;
-    case 218: // set_tid_address
-        ++counters.tid_sets;
-        thread.clear_child_tid = r.rdi;
-        return thread.tid;
     case 74: // fsync
     case 75: // fdatasync
     case 93: // fchown
     case 91: { // fchmod
         auto file = thread.files->get(uint32_t(r.rdi));
         if (!file || (file->flags & Linux_o_path)) return -EBADF;
+        if (r.rax == 93 && file->object->ops) return file->object->ops->chown(r.rsi, r.rdx);
         if (!file->object->ram_attrs) return -EOPNOTSUPP;
         // RAM上への書込みは完了済みで、永続化先はない。
         if (r.rax == 74 || r.rax == 75) return 0;
@@ -785,25 +710,117 @@ long linux_syscall(Thread_state &thread, Registers &r)
     case 83: // mkdir
     case 258: // mkdirat
         return change_path(thread, r);
-    case 60: // exit
-    case 231: // exit_group
-        exit_thread(thread, r.rdi & 255, r.rax == 231);
-        return 0;
     default:
-        // Linux番号をそのままFiascoへ渡すと、全く別のカーネル操作になる。
-        // 配布済みバイナリの失敗原因を特定できるよう、未対応番号の初回だけを診断へ残す。
-        if (r.rax < 512) {
-            static unsigned char logged[512 / 8]{};
-            unsigned char mask = static_cast<unsigned char>(1U << (r.rax & 7));
-            if (!(__atomic_fetch_or(&logged[r.rax >> 3], mask, __ATOMIC_RELAXED) & mask))
-                std::printf("[linux-comp] Unsupported Linux syscall: number=%llu\n",
-                            static_cast<unsigned long long>(r.rax));
-        } else {
-            std::printf("[linux-comp] Unsupported Linux syscall: number=%llu\n",
-                        static_cast<unsigned long long>(r.rax));
-        }
-        return -ENOSYS;
+        return control_call(thread, r);
     }
 }
 
+long linux_syscall(Thread_state &thread, Registers &r)
+{
+    auto &space = *thread.process->address_space;
+    auto &counters = thread.counters;
+    switch (r.rax) {
+    case 0: // read
+        ++counters.reads;
+        return read_file(thread, r);
+    case 1: // write
+        ++counters.writes;
+        return write_file(thread, r);
+    case 63: { // uname
+        static constexpr char names[6][65] = {"Linux", "capcomp", "6.1.0-capcomp", "#1", "x86_64", "(none)"};
+        return Guest_access(space).store(r.rdi, names) ? 0 : -EFAULT;
+    }
+    case 27: // mincore
+        return with_guest_memory(space, [&](auto &access) { return memory_residency(space, access, r); });
+    case 102: case 104: // getuid, getgid
+    case 107: case 108: // geteuid, getegid
+    case 115: case 118: case 120: // getgroups, getresuid, getresgid
+        return identity_call(thread, r);
+    case 39: // getpid
+        return thread.process->pid;
+    case 35: // nanosleep
+    case 230: // clock_nanosleep
+        enter_state(State_domain::Process);
+        return sleep_call(thread, r);
+    case 202: // futex
+        ++counters.futexes;
+        return futex_call(thread, r);
+    case 24: // sched_yield
+        unlock_state();
+        sched_yield();
+        lock_state();
+        return 0;
+    case 228: // clock_gettime
+        return read_clock(thread, r);
+    case 96: // gettimeofday
+        return read_timeval(space, r);
+    case 318: // getrandom
+        return with_guest_memory(space, [&](auto &access) { return read_random(access, r); });
+    case 323: // userfaultfd
+        // ゲストへのページフォールト委譲は提供しない。ARTは通常のGCへ切り替える。
+        return -EOPNOTSUPP;
+    case 146: // sched_get_priority_max
+    case 147: // sched_get_priority_min
+        switch (int(r.rdi)) {
+        case 1: case 2: return r.rax == 146 ? 99 : 1;
+        case 0: case 3: case 5: case 6: return 0;
+        default: return -EINVAL;
+        }
+    case 110: // getppid
+        return parent_pid(*thread.process);
+    case 16: { // ioctl
+        ++counters.ioctls;
+        auto args = r;
+        args.rsi = uint32_t(r.rsi);
+        // モジュールは取得した open を保持し、デバイス自身のロックで処理する。
+        // VFS 内蔵の ioctl は Files を取得した後に FD の対応を確定する。
+        auto file = thread.files->share(uint32_t(r.rdi));
+        if (!file) return -EBADF;
+        if (!file->object->ops) {
+            enter_state(State_domain::Files);
+            file = thread.files->share(uint32_t(r.rdi));
+            if (!file) return -EBADF;
+        }
+        if (file->object->ops)
+            return file->object->ops->ioctl(thread, *file, args);
+        if (file->object->evdev)
+            return file->object->evdev->ioctl(thread, args);
+        if (file->object->drm)
+            return drm_ioctl(thread, args);
+        Process_guard guard;
+        return terminal_ioctl(thread, args);
+    }
+    case 232: // epoll_wait
+    case 281: // epoll_pwait
+        if (r.rax == 281 && r.r8) lock_both_domains();
+        return wait_epoll(thread, r);
+    case 9: // mmap
+        enter_state(r.r10 & MAP_ANONYMOUS ? State_domain::Maps : State_domain::Both);
+        ++counters.mmaps;
+        return map_memory(thread, r);
+    case 26: // msync
+        enter_state(State_domain::Maps);
+        return sync_memory(thread, r);
+    case 10: // mprotect
+        enter_state(State_domain::Maps);
+        ++counters.mprotects;
+        return protect_memory(thread, r);
+    case 11: // munmap
+        enter_state(State_domain::Maps);
+        ++counters.munmaps;
+        return unmap_memory(thread, r);
+    case 158: // arch_prctl
+        ++counters.arch_prctls;
+        return arch_prctl(thread, r);
+    case 186: // gettid
+        // LinuxのTIDはnativeのCapability selectorやpthread識別子とは別物。
+        return thread.tid;
+    case 218: // set_tid_address
+        ++counters.tid_sets;
+        thread.clear_child_tid = r.rdi;
+        return thread.tid;
+    default:
+        return file_call(thread, r);
+    }
+}
 }

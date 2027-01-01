@@ -27,6 +27,8 @@ constexpr uint64_t Signal_child = 17;
 constexpr size_t Max_workers = 256;
 struct Worker {
     pthread_t native;
+    pthread_mutex_t start = PTHREAD_MUTEX_INITIALIZER;
+    ~Worker() { pthread_mutex_destroy(&start); }
     std::unique_ptr<Thread_state> thread;
     bool completed = false;
 };
@@ -39,7 +41,7 @@ void try_stop_guest(Thread_state &thread)
     if (thread.phase != Thread_phase::Guest)
         return;
     auto cap = __atomic_load_n(&thread.native_thread, __ATOMIC_ACQUIRE);
-    if (!cap)
+    if (!cap || fault_in_progress(thread.execution))
         return;
     uintptr_t park = reinterpret_cast<uintptr_t>(capcomp_park);
     l4_addr_t ip = park;
@@ -104,6 +106,10 @@ void stop_group(Thread_state &caller, int status)
 void *run_guest(void *argument)
 {
     auto &worker = *static_cast<Worker *>(argument);
+    pthread_mutex_lock(&worker.start);
+    pthread_mutex_unlock(&worker.start);
+    if (!worker.thread)
+        return nullptr;
     auto &thread = *worker.thread;
     lock_state();
     bool skip = thread.process->group_exiting;
@@ -157,26 +163,9 @@ void prepare_child_execution(Thread_state &thread, Thread_state const &parent,
     copy_guest_fx(frame - Fx_state_size, parent.execution, r);
 }
 
-}
-
-long clone_shared(Thread_state &parent, Registers const &r)
+long validate_clone(Thread_state &parent, Registers const &r)
 {
     uint64_t flags = r.rdi;
-    constexpr uint64_t Supported = Exit_signal_mask | Vm | Fs | Files | Sighand | Thread | Sysvsem
-                                 | Settls | Parent_tid | Clear_tid | Child_tid | Detached;
-    if (flags & ~Supported)
-        return -EOPNOTSUPP;
-    if (!(flags & Vm) || ((flags & Thread) && !(flags & Sighand)))
-        return -EINVAL;
-    if ((flags & Exit_signal_mask) != 0 && (flags & Exit_signal_mask) != Signal_child)
-        return -EOPNOTSUPP;
-    if ((flags & Thread) && (flags & Exit_signal_mask))
-        return -EINVAL;
-    // join中には状態ロックを解放するので、guestから渡されたアドレスの検査より先に回収する。
-    collect_workers();
-    control_checkpoint(parent);
-    if (parent.process->group_exiting)
-        return -EINTR;
     auto &space = *parent.process->address_space;
     // 共有スタックで親子を復帰させると互いのフレームを上書きする。vforkは別経路が必要。
     if (!r.rsi)
@@ -191,6 +180,17 @@ long clone_shared(Thread_state &parent, Registers const &r)
         return -EPERM;
     if (workers.size() >= Max_workers)
         return -EAGAIN;
+    return 0;
+}
+
+long publish_thread(Thread_state &parent, Registers const &r, Worker &worker)
+{
+    uint64_t flags = r.rdi;
+    control_checkpoint(parent);
+    if (parent.process->group_exiting)
+        return -EINTR;
+    if (long result = validate_clone(parent, r))
+        return result;
     long error;
     uint32_t tid = allocate_tid(*parent.process, &error, flags & Thread);
     if (!tid)
@@ -219,9 +219,8 @@ long clone_shared(Thread_state &parent, Registers const &r)
         if (error < 0)
             return error;
     }
-    auto worker = std::make_unique<Worker>();
-    worker->thread = std::make_unique<Thread_state>(process, tid);
-    auto &thread = *worker->thread;
+    worker.thread = std::make_unique<Thread_state>(process, tid);
+    auto &thread = *worker.thread;
     thread.comm = parent.comm;
     thread.filter = parent.filter;
     thread.suspend = parent.suspend;
@@ -241,27 +240,64 @@ long clone_shared(Thread_state &parent, Registers const &r)
     thread.clear_child_tid = flags & Clear_tid ? r.r10 : 0;
     prepare_child_execution(thread, parent, r, flags);
     register_thread(thread);
-    error = create_native_thread(&worker->native, run_guest, worker.get(), true);
-    if (error < 0) {
-        if (record) {
-            record_exit(*process);
-            reap_process_record(*parent.process, tid);
-        }
-        auto &threads = process->threads;
-        threads.erase(std::remove(threads.begin(), threads.end(), &thread), threads.end());
-        --space.execution_threads;
-        return error;
-    }
     if (record)
         parent.process->children.push_back(record);
-    // 子は両ロック取得まで待つので、TID公開と所有権の確立を先に完了できる。
+    // startの解放前に親子のTIDを公開する。
     if (flags & Parent_tid)
         std::memcpy(reinterpret_cast<void *>(r.rdx), &tid, sizeof(tid));
     if (flags & Child_tid)
         std::memcpy(reinterpret_cast<void *>(r.r10), &tid, sizeof(tid));
+    return tid;
+}
+
+}
+
+long clone_shared(Thread_state &parent, Registers const &r)
+{
+    uint64_t flags = r.rdi;
+    constexpr uint64_t Supported = Exit_signal_mask | Vm | Fs | Files | Sighand | Thread | Sysvsem
+                                 | Settls | Parent_tid | Clear_tid | Child_tid | Detached;
+    if (flags & ~Supported)
+        return -EOPNOTSUPP;
+    if (!(flags & Vm) || ((flags & Thread) && !(flags & Sighand)))
+        return -EINVAL;
+    if ((flags & Exit_signal_mask) != 0 && (flags & Exit_signal_mask) != Signal_child)
+        return -EOPNOTSUPP;
+    if ((flags & Thread) && (flags & Exit_signal_mask))
+        return -EINVAL;
+    // join中には状態ロックを解放するので、guestから渡されたアドレスの検査より先に回収する。
+    collect_workers();
+    control_checkpoint(parent);
+    if (parent.process->group_exiting)
+        return -EINTR;
+    if (long result = validate_clone(parent, r))
+        return result;
+    // nativeスレッドの生成中は他のsyscallを止めない。
+    // 子はゲストの状態に触れる前にstartで待つ。
+    auto worker = std::make_unique<Worker>();
+    pthread_mutex_lock(&worker->start);
+    long error;
+    {
+        State_release release;
+        error = create_native_thread(&worker->native, run_guest, worker.get(), true);
+    }
+    if (error < 0) {
+        pthread_mutex_unlock(&worker->start);
+        return error;
+    }
+    // 生成中にmunmapやグループ終了があり得るため、登録直前に再検査する。
+    long tid = publish_thread(parent, r, *worker);
+    if (tid < 0) {
+        pthread_mutex_unlock(&worker->start);
+        State_release release;
+        if (int error = pthread_join(worker->native, nullptr))
+            fail("Cannot join unpublished thread", error);
+        return tid;
+    }
     workers.push_back(std::move(worker));
+    pthread_mutex_unlock(&workers.back()->start);
     if (verbose_startup)
-        std::printf("[capcomp-clone] parent=%u child=%u vm=shared group=%s files=%s\n",
+        std::printf("[capcomp-clone] parent=%u child=%ld vm=shared group=%s files=%s\n",
                     parent.process->pid, tid, flags & Thread ? "shared" : "separate",
                     flags & Files ? "shared" : "copied");
     return tid;
@@ -326,6 +362,8 @@ void exit_thread(Thread_state &thread, int status, bool group)
     if (process.filesystem == thread.filesystem)
         process.filesystem.reset();
     thread.files.reset();
+    if (retiring_fork_task(process) && thread.filesystem.unique() && thread.filesystem->root.unique())
+        thread.filesystem->root->retire_cache();
     thread.filesystem.reset();
     // 最後の実行スレッドが消えるまでは、Linuxプロセスの終了を親へ通知しない。
     if (threads.empty()) {

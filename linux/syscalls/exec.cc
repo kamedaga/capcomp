@@ -61,7 +61,7 @@ long stage_elf(Exec_image &next, Loaded_elf &loaded, File_object const &file)
     auto const &image = loaded.image;
     size_t size = image.last_page - image.first_page;
     uintptr_t address = image.header.e_type == ET_DYN
-        ? space.find_free(Mmap_start, Mmap_end, size, image.alignment, image.first_page) : image.first_page;
+        ? space.find_free(space.mmap_area.address, Mmap_end, size, image.alignment, image.first_page) : image.first_page;
     if (!address)
         return -ENOMEM;
     if (address < Stack_address + Stack_size && Stack_address < address + size)
@@ -176,6 +176,8 @@ long exec_process(Thread_state &thread, Registers const &r)
         return -EOPNOTSUPP;
     auto next = std::make_shared<Exec_image>();
     next->space->memory = space.memory;
+    // Preserve the task's configured guest mapping range across exec, as on fork.
+    next->space->set_mmap_start(space.mmap_area.address);
     std::string path;
     size_t budget = Argument_bytes;
     long error = copy_string(space, r.rdi, path, budget);
@@ -244,6 +246,7 @@ int run_exec_images(Thread_state &thread)
         thread.process->filesystem = thread.filesystem;
         record_exec(*thread.process);
         thread.process->identity.keep_caps = false;
+        thread.process->identity.dumpable = true;
         thread.files->close_on_exec();
         thread.process->signal_actions = std::make_shared<Signal_actions>(*thread.process->signal_actions);
         for (auto &action : thread.process->signal_actions->entries)

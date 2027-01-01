@@ -416,6 +416,11 @@ uint32_t parent_pid(Process_state const &process)
     return parent_dead(process) ? 1 : process.parent_pid;
 }
 
+bool retiring_fork_task(Process_state const &process)
+{
+    return process.fork_child && !process.address_space->execution_threads && watched.empty();
+}
+
 void process_exited(Thread_state &thread)
 {
     auto &process = *thread.process;
@@ -424,6 +429,8 @@ void process_exited(Thread_state &thread)
     release_vfork(process);
     if (process.family) process.family->retire_id(process.pid);
     // Linuxの親は既に終了した。native backendだけ残し、子の親子関係はPID 1へ移す。
+    if (!watched.empty() && !process.address_space->execution_threads)
+        process.address_space->release_mappings();
     auto children = std::move(process.children);
     for (auto const &child : children)
         adopt(child);

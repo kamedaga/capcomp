@@ -33,6 +33,7 @@ void register_child(std::shared_ptr<Process_state> const &process,
                     std::shared_ptr<Child_task> const &child);
 void unregister_child(std::shared_ptr<Child_task> const &child);
 uint32_t parent_pid(Process_state const &process);
+bool retiring_fork_task(Process_state const &process);
 void process_exited(Thread_state &thread);
 void release_vfork(Process_state &process);
 void drain_native_children();

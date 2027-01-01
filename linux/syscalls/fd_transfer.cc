@@ -1,4 +1,5 @@
 #include "fd_transfer.h"
+#include "../extension.h"
 #include "drm.h"
 #include "lifecycle.h"
 #include "eventfd.h"
@@ -46,11 +47,21 @@ static size_t rights_cap_count(File_object::Kind kind, bool stream)
     }
 }
 
+// 読み取り専用の RAM ファイルは現在の長さと読み取り用の実体だけを渡す。
+// 更新可能な長さや seal を含む制御ページは受信側に公開しない。
+static File_object::Kind transfer_kind(File_description const &file)
+{
+    auto const &object = *file.object;
+    if (object.kind == File_object::Kind::Memfd && object.ram_attrs && (file.flags & O_ACCMODE) == O_RDONLY)
+        return File_object::Kind::Regular;
+    return object.kind;
+}
+
 size_t fd_cap_count(Transferred_fds const &files)
 {
     size_t count = 0;
     for (size_t i = 0; i < files.size(); ++i)
-        count += socket_ref(files, i) ? 1 : rights_cap_count(files[i]->object->kind,
+        count += socket_ref(files, i) ? 1 : rights_cap_count(transfer_kind(*files[i]),
             files[i]->object->socket && files[i]->object->socket->type == Socket_stream);
     return count;
 }
@@ -69,9 +80,23 @@ long prepare_fd_transfer(Transferred_fds const &files, L4::Cap<L4Re::Mem_alloc> 
     for (size_t i = 0; i < files.size(); ++i) {
         auto const &file = files[i];
         auto const &object = *file->object;
-        // Task専用ファイルは他プロセスとのレコードロックを提供しない。
-        if (object.ram_attrs || object.ops || object.unix_socket)
+        if (object.ops && object.kind == File_object::Kind::External) {
+            long error = object.ops->delegate(*file, memory.cap());
+            if (error < 0) return error;
+            if (transport != Fd_transport::Delegated && !accepts_scm_rights(object.ops->delegation.protocol))
+                return -EOPNOTSUPP;
+            continue;
+        }
+        if (object.ops || object.unix_socket)
             return -EOPNOTSUPP;
+        if (object.ram_attrs) {
+            if (transport != Fd_transport::Delegated || object.kind != File_object::Kind::Memfd
+                || (file->flags & Linux_o_path) || file->file_locked)
+                return -EOPNOTSUPP;
+            // L4 の書込み用 Dataspace は読取りも可能。既存データは渡さない。
+            if ((file->flags & O_ACCMODE) == O_WRONLY && memfd_size(*object.shared_backing))
+                return -EOPNOTSUPP;
+        }
         if (object.kind == File_object::Kind::Drm) {
             // 通常のDRM fdや、コマンド領域と同居する非公開GEMは転送しない。
             if (transport != Fd_transport::Delegated || !dma_buf_token(object).is_valid())
@@ -91,11 +116,14 @@ long prepare_fd_transfer(Transferred_fds const &files, L4::Cap<L4Re::Mem_alloc> 
                 return -EOPNOTSUPP;
         } else if (object.socket) {
             auto &pair = *object.socket;
-            if (transport != Fd_transport::Delegated || (pair.type != Socket_seqpacket && pair.type != Socket_stream)
-                || (pair.local_gate.is_valid() && !socket_ref(files, i)))
+            if ((transport != Fd_transport::Delegated && transport != Fd_transport::Stream)
+                || (pair.type != Socket_seqpacket && pair.type != Socket_stream))
                 return -EOPNOTSUPP;
-            // 委譲で受け取った端点は既に通知用のcapを持つ。転送時は同じものを渡す。
-            if (!socket_ref(files, i) && pair.owner_id != Delegated_owner) {
+            bool published = transport == Fd_transport::Stream && pair.type == Socket_stream
+                             && pair.local_gate.is_valid() && pair.owner_id == native_pid();
+            if (!socket_ref(files, i) && !published && pair.local_gate.is_valid())
+                return -EOPNOTSUPP;
+            if (!socket_ref(files, i) && !published && pair.owner_id != Delegated_owner) {
                 if (pair.owner_id)
                     return -EOPNOTSUPP;
                 if (pair.event.prepare(Packet_waiters) < 0 || pair.readiness.prepare() < 0)
@@ -107,11 +135,13 @@ long prepare_fd_transfer(Transferred_fds const &files, L4::Cap<L4Re::Mem_alloc> 
                 pair.owner_id = pair.event.owner_id = native_pid();
             }
         } else if (object.kind == File_object::Kind::Memfd) {
-            long result = publish_memfd(*object.shared_backing);
-            if (result < 0)
-                return -ENOMEM;
+            if (transfer_kind(*file) == File_object::Kind::Memfd) {
+                long result = object.ram_attrs ? prepare_ram_transfer(*file->object, memory)
+                                               : publish_memfd(*object.shared_backing);
+                if (result < 0) return result;
+            }
         } else if (object.pipe) {
-            if (transport == Fd_transport::Independent)
+            if (transport == Fd_transport::Independent || transport == Fd_transport::Stream)
                 return -EOPNOTSUPP;
             long result = object.pipe->readiness.prepare();
             if (result < 0)
@@ -122,6 +152,8 @@ long prepare_fd_transfer(Transferred_fds const &files, L4::Cap<L4Re::Mem_alloc> 
             auto offset = std::make_shared<Shared_offset>();
             if (offset->page.allocate(Page_size, memory) < 0)
                 return -ENOMEM;
+            // 並行する read が使っている位置を引き継いでから共有を開始する。
+            std::lock_guard lock(file->position_mutex);
             offset->value().offset = file->offset;
             offset->value().flags = file->flags;
             file->shared_offset = std::move(offset);
@@ -134,7 +166,7 @@ void encode_fds(l4_umword_t *words, Transferred_fds const &files)
 {
     for (size_t i = 0; i < files.size(); ++i) {
         auto const &object = *files[i]->object;
-        words[0] = unsigned(object.kind) | (object.terminal ? 0x100 : 0) | (socket_ref(files, i) << 9);
+        words[0] = unsigned(transfer_kind(*files[i])) | (object.terminal ? 0x100 : 0) | (socket_ref(files, i) << 9);
         // 長さを使わない socketpair は bit 0 に端点番号、bit 1 にストリーム種別を格納。
         words[1] = object.size;
         if (object.socket)
@@ -142,6 +174,10 @@ void encode_fds(l4_umword_t *words, Transferred_fds const &files)
         if (object.kind == File_object::Kind::Memfd)
             words[1] = memfd_size(*object.shared_backing);
         words[2] = object.socket && object.socket->type == Socket_stream ? object.socket->owner() : object.inode;
+        if (object.ops) {
+            words[1] = object.ops->delegation.protocol;
+            words[2] = files[i]->flags;
+        }
         words += Fd_words;
     }
 }
@@ -161,6 +197,11 @@ void write_fd_caps(l4_umword_t *items, Transferred_fds const &files)
     for (size_t i = 0; i < files.size(); ++i) {
         auto const &file = files[i];
         auto const &object = *file->object;
+        if (object.ops) {
+            add(L4::Cap<void>(object.ops->delegation.cap), L4_CAP_FPAGE_RS);
+            add(file->shared_offset->page.cap.get(), L4_CAP_FPAGE_RW);
+            continue;
+        }
         if (object.kind == File_object::Kind::Drm) {
             add(dma_buf_token(object), L4_CAP_FPAGE_R);
             continue;
@@ -179,7 +220,8 @@ void write_fd_caps(l4_umword_t *items, Transferred_fds const &files)
             continue;
         }
         if (object.kind == File_object::Kind::Memfd)
-            add(object.shared_backing->dataspace(), memfd_export_read_only(*object.shared_backing, false)
+            add(object.shared_backing->dataspace(), (file->flags & O_ACCMODE) == O_RDONLY
+                || memfd_export_read_only(*object.shared_backing, false)
                 ? L4_CAP_FPAGE_R : L4_CAP_FPAGE_RW);
         else if (object.temporary)
             add(object.temporary->page.cap.get(), L4_CAP_FPAGE_RW);
@@ -206,7 +248,7 @@ void write_fd_caps(l4_umword_t *items, Transferred_fds const &files)
         if (object.pipe)
             for (auto const &irq : object.pipe->readiness.capabilities())
                 add(irq.get(), L4_CAP_FPAGE_RS);
-        if (object.kind == File_object::Kind::Memfd) {
+        if (transfer_kind(*file) == File_object::Kind::Memfd) {
             auto &futex = *object.shared_backing->shared_futex;
             add(futex.page.cap.get(), L4_CAP_FPAGE_RW);
             for (size_t i = 0; i < Memfd_waiters; ++i)
@@ -265,7 +307,7 @@ long receive_socket_pair(Received_caps &caps, unsigned side, unsigned type,
 
 long decode_fds(l4_umword_t const *words, size_t count, Cap_slots caps, size_t first_cap,
                 std::shared_ptr<Process_family> const &family, Transferred_fds &files,
-                Fd_transport transport, uint32_t remote_owner)
+                Fd_transport transport, uint32_t remote_owner, Reply_gates *reply_gates)
 {
     if ((transport != Fd_transport::Delegated && count > Max_transferred_fds)
         || first_cap > caps.size || count > caps.size - first_cap
@@ -283,10 +325,22 @@ long decode_fds(l4_umword_t const *words, size_t count, Cap_slots caps, size_t f
         size_t ref = socket_ref(words[0]);
         first_cap += ref ? 1 : rights_cap_count(file->kind, words[1] & 2);
         if (transport != Fd_transport::Delegated &&
-            (file->kind == File_object::Kind::Drm || file->kind == File_object::Kind::Socket ||
+            (file->kind == File_object::Kind::Drm ||
+             (file->kind == File_object::Kind::Socket && transport != Fd_transport::Stream) ||
              file->kind == File_object::Kind::Temporary))
             return -EOPNOTSUPP;
         switch (file->kind) {
+        case File_object::Kind::External: {
+            if (!words[1] || words[1] > UINT32_MAX ||
+                (transport != Fd_transport::Delegated && !accepts_scm_rights(words[1])))
+                return -EOPNOTSUPP;
+            auto token = received.take<void>(0);
+            description->flags = words[2];
+            file->size = 0;
+            long error = receive_file(words[1], *description, token.get().cap(), native_pid());
+            if (error < 0) return error;
+            break;
+        }
         case File_object::Kind::Drm:
             if (!receive_dma_buf(*file, received.take<void>(0)))
                 return -EINVAL;
@@ -322,11 +376,22 @@ long decode_fds(l4_umword_t const *words, size_t count, Cap_slots caps, size_t f
                     return -EMFILE;
                 break;
             }
+            if (type == Socket_stream && transport == Fd_transport::Stream) {
+                if (!reply_gates) return -EINVAL;
+                auto existing = imported_stream(L4::Cap<L4Re::Dataspace>(caps.data[received.first].get().cap()));
+                if (existing) {
+                    description = make_socket_description(existing, side, 0);
+                    if (!description) return -EMFILE;
+                    (*reply_gates)[i] = existing->local_gate.get();
+                    break;
+                }
+            }
             long result = receive_socket_pair(received, side, type, description);
             if (result < 0) return result;
             if (type == Socket_stream) {
                 auto gate = received.take<L4::Ipc_gate>(3 + Packet_waiters + Readiness_observers);
-                result = connect_delegated_stream(description->object->socket, words[2], std::move(gate));
+                result = connect_delegated_stream(description->object->socket, words[2], std::move(gate),
+                                                  reply_gates ? &(*reply_gates)[i] : nullptr);
                 if (result < 0) return result;
             }
             break;
@@ -389,7 +454,8 @@ long decode_fds(l4_umword_t const *words, size_t count, Cap_slots caps, size_t f
         if (page.attach(Page_size, L4Re::Rm::F::RW) < 0)
             return -EIO;
         // アクセスモードは受信時に確定する。未設定のままでは転送したmemfdがO_RDONLYになる。
-        description->flags = __atomic_load_n(&description->status_flags(), __ATOMIC_RELAXED);
+        if (!file->ops)
+            description->flags = __atomic_load_n(&description->status_flags(), __ATOMIC_RELAXED);
         files.push_back(std::move(description));
     }
     return 0;

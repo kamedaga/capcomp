@@ -15,6 +15,10 @@ namespace {
 thread_local Thread_state *active_syscall;
 thread_local State_domain domain;
 pthread_mutex_t process_mutex, files_mutex;
+Read_mostly_lock lifecycle;
+thread_local std::mutex *device_mutex;
+thread_local Mapping_lock *borrowed;
+thread_local bool extra_files, extra_process;
 pthread_cond_t state_changed = PTHREAD_COND_INITIALIZER;
 
 struct Interruptible_wait {
@@ -42,6 +46,76 @@ void set_guest_quantum(pthread_t id, l4_sched_cpu_set_t affinity)
         std::fprintf(stderr, "[linux-comp] Cannot set guest time slice\n");
 }
 
+}
+
+pthread_rwlock_t &Read_mostly_lock::local()
+{
+    // native スレッドの生存中は区画を変えない。CPU 移動や exec でも対が崩れない。
+    static unsigned next;
+    thread_local unsigned const slot = __atomic_fetch_add(&next, 1U, __ATOMIC_RELAXED) % std::size(slots);
+    return slots[slot].lock;
+}
+
+Read_mostly_lock::Read_mostly_lock(Readers readers)
+{
+    pthread_rwlockattr_t attr;
+    if (int error = pthread_rwlockattr_init(&attr))
+        fail("Cannot initialize rwlock attributes", error);
+    // L4Re の LinuxThreads は attr_init と静的初期化で既定値が異なる。
+    if (readers == Readers::Interdependent) {
+        if (int error = pthread_rwlockattr_setkind_np(&attr, PTHREAD_RWLOCK_PREFER_READER_NP))
+            fail("Cannot permit dependent readers", error);
+    } else if (int error = pthread_rwlockattr_setkind_np(&attr, PTHREAD_RWLOCK_PREFER_WRITER_NP))
+        fail("Cannot set writer preference", error);
+    for (auto &slot : slots)
+        if (int error = pthread_rwlock_init(&slot.lock, &attr))
+            fail("Cannot initialize shared section", error);
+    pthread_rwlockattr_destroy(&attr);
+}
+
+Read_mostly_lock::~Read_mostly_lock()
+{
+    for (auto &slot : slots)
+        pthread_rwlock_destroy(&slot.lock);
+}
+
+void Read_mostly_lock::lock_shared()
+{
+    if (int error = pthread_rwlock_rdlock(&local()))
+        fail("Cannot enter shared section", error);
+}
+
+void Read_mostly_lock::unlock_shared()
+{
+    if (int error = pthread_rwlock_unlock(&local()))
+        fail("Cannot leave shared section", error);
+}
+
+void Read_mostly_lock::lock()
+{
+    // Files を保持する読み手が Process の読み手を待つこともある。
+    // 一部の区画を保持したまま他の区画の読み手を待たない。
+    for (;;) {
+        size_t i = 0;
+        for (; i < std::size(slots); ++i) {
+            int error = pthread_rwlock_trywrlock(&slots[i].lock);
+            if (error == EBUSY) break;
+            if (error) fail("Cannot enter exclusive section", error);
+        }
+        if (i == std::size(slots)) return;
+        auto &busy = slots[i].lock;
+        while (i) pthread_rwlock_unlock(&slots[--i].lock);
+        if (int error = pthread_rwlock_wrlock(&busy))
+            fail("Cannot wait for shared section", error);
+        pthread_rwlock_unlock(&busy);
+    }
+}
+
+void Read_mostly_lock::unlock()
+{
+    for (auto &slot : slots)
+        if (int error = pthread_rwlock_unlock(&slot.lock))
+            fail("Cannot leave exclusive section", error);
 }
 
 long cpu_mask(l4_umword_t &mask)
@@ -136,25 +210,58 @@ static void release(pthread_mutex_t &mutex)
         fail("Cannot unlock state lock", error);
 }
 
-void lock_state()
+static bool has_files()
 {
-    if (domain != State_domain::Process)
-        acquire(files_mutex);
-    if (domain != State_domain::Files)
-        acquire(process_mutex);
+    return domain == State_domain::Files
+        || domain == State_domain::Both || extra_files;
 }
 
-// 呼出し中のThreadはSyscallとして公開済み。片方のロックで取得した
-// ポインタを持ち越さず、合流後に共有状態を再検査する。
-void lock_both_domains()
+static bool has_process()
 {
-    if (domain == State_domain::Process) {
-        release(process_mutex);
-        lock_state(State_domain::Both);
-    } else if (domain == State_domain::Files) {
-        acquire(process_mutex);
-        domain = State_domain::Both;
+    return domain == State_domain::Process
+        || domain == State_domain::Both || extra_process;
+}
+
+static bool shared_execution()
+{
+    return domain == State_domain::Running || domain == State_domain::Maps
+        || domain == State_domain::Device;
+}
+
+// Files と Process の既存の処理には、検査後にゲスト番地を直接使うものがある。
+// 待機や IPC をまたいで pin しない。再開後の検査には新しい写像を使う。
+static void pin_guest()
+{
+    if (active_syscall && (domain == State_domain::Files || domain == State_domain::Process)) {
+        borrowed = &active_syscall->process->address_space->mapping_lock;
+        borrowed->pin();
     }
+}
+
+static void unpin_guest()
+{
+    if (borrowed) {
+        borrowed->unpin();
+        borrowed = nullptr;
+    }
+}
+
+// lifecycle → 写像変更またはデバイス → Files → Process → ゲスト番地。
+// 制御側は個々のオブジェクトを取得せず、共有区間の終了を待つ。
+void lock_state()
+{
+    if (shared_execution()) {
+        lifecycle.lock_shared();
+        if (domain == State_domain::Device)
+            device_mutex->lock();
+        if (domain == State_domain::Maps)
+            active_syscall->process->address_space->mapping_lock.transaction.lock();
+    } else if (domain == State_domain::Both) {
+        lifecycle.lock();
+    }
+    if (has_files()) acquire(files_mutex);
+    if (has_process()) acquire(process_mutex);
+    pin_guest();
 }
 
 void lock_state(State_domain requested)
@@ -163,43 +270,110 @@ void lock_state(State_domain requested)
     lock_state();
 }
 
-void unlock_state()
+static void release_resources()
 {
-    if (domain != State_domain::Files)
-        release(process_mutex);
-    if (domain != State_domain::Process)
-        release(files_mutex);
+    if (has_files()) release(files_mutex);
+    if (domain == State_domain::Device)
+        device_mutex->unlock();
+    if (domain == State_domain::Maps)
+        active_syscall->process->address_space->mapping_lock.transaction.unlock();
+    if (domain == State_domain::Both)
+        lifecycle.unlock();
+    else if (shared_execution())
+        lifecycle.unlock_shared();
 }
 
-Process_guard::Process_guard() : acquired(domain == State_domain::Files)
+void unlock_state()
+{
+    unpin_guest();
+    if (has_process()) release(process_mutex);
+    release_resources();
+}
+
+// 共有オブジェクトの借用前に呼ぶ。制御要求で合流済みならそのまま完了する。
+void enter_state(State_domain requested)
+{
+    if (domain == requested || domain == State_domain::Both) return;
+    unlock_state();
+    lock_state(requested);
+}
+
+void lock_both_domains()
+{
+    enter_state(State_domain::Both);
+}
+
+Device_scope::Device_scope(std::mutex &mutex) : previous(domain)
+{
+    if (previous == State_domain::Running) {
+        // lifecycle の共有権を維持したまま対象のロックだけを追加する。
+        device_mutex = &mutex;
+        domain = State_domain::Device;
+        device_mutex->lock();
+    } else {
+        unlock_state();
+        device_mutex = &mutex;
+        lock_state(State_domain::Device);
+    }
+}
+
+Device_scope::~Device_scope()
+{
+    if (previous == State_domain::Running) {
+        device_mutex->unlock();
+        domain = previous;
+    } else {
+        unlock_state();
+        lock_state(previous);
+    }
+    device_mutex = nullptr;
+}
+
+Files_guard::Files_guard(bool needed)
+: acquired(needed && (domain == State_domain::Device || domain == State_domain::Running || domain == State_domain::Idle) && !extra_files)
+{
+    if (acquired) {
+        acquire(files_mutex);
+        extra_files = true;
+    }
+}
+
+Files_guard::~Files_guard()
+{
+    if (acquired) {
+        extra_files = false;
+        release(files_mutex);
+    }
+}
+
+Process_guard::Process_guard() : acquired(!has_process())
 {
     if (acquired) {
         acquire(process_mutex);
-        domain = State_domain::Both;
+        extra_process = true;
     }
 }
 
 Process_guard::~Process_guard()
 {
     if (acquired) {
-        domain = State_domain::Files;
+        extra_process = false;
         release(process_mutex);
     }
 }
 
-// 待機条件を確認した時点からcond_waitの登録まではProcessを保持する。
-// Filesを保持したまま寝ない。復帰時は取得順を守り、呼出し側で条件を再検査する。
+// 条件の検査から cond_wait まで Process を保持する。復帰時は取得順を守る。
 static int sleep_on(pthread_cond_t &changed, timespec const *deadline = nullptr)
 {
-    bool files = domain == State_domain::Both;
-    if (files)
-        release(files_mutex);
+    unpin_guest();
+    release_resources();
     int result = deadline ? pthread_cond_timedwait(&changed, &process_mutex, deadline)
                           : pthread_cond_wait(&changed, &process_mutex);
-    if (files) {
+    if (domain != State_domain::Process) {
         release(process_mutex);
         lock_state();
-    }
+    } else
+        pin_guest();
     return result;
 }
 
@@ -220,7 +394,7 @@ void control_checkpoint(Thread_state &thread)
         pthread_cond_broadcast(&state_changed);
     while (process.fork_waiting || (process.stopped && !process.group_exiting))
         sleep_on(state_changed);
-    thread.phase = Thread_phase::Syscall;
+    thread.phase.store(Thread_phase::Syscall, std::memory_order_release);
 }
 
 bool wait_for_fork_peers(Thread_state &caller)
@@ -364,8 +538,9 @@ void Wait_queue::notify_thread(uint32_t tid)
 
 void Wait_queue::wait_ipc(Thread_state &thread, uintptr_t irq, void (*receive)(void *), void *arg)
 {
-    // IPC待機はFiles下で登録する。制御要求の発行側も必ずFilesを保持する。
+    // デバイス別の列と割込み先の両方を Process で保護する。
     // 登録からopen wait開始までの通知はIRQに保留される。UTCBはreceive内で退避する。
+    Process_guard guard;
     begin_wait(&thread);
     {
         Ipc_wait device(receivers, thread, irq);
@@ -386,6 +561,40 @@ long wait_semaphore(Thread_state &thread, L4::Cap<L4::Semaphore> semaphore, l4_t
     lock_state();
     end_wait(&thread);
     return result;
+}
+
+// 登録先の bucket と独立して眠る。待機中は実行権を手放すので、fork や
+// シグナル配送も進行できる。復帰時は必ず待機者の mutex を先に手放す。
+int Futex_wait::wait(Thread_state &thread, timespec const *deadline)
+{
+    std::unique_lock lock(mutex);
+    while (!awakened) {
+        if (thread.process->group_exiting || signal_ready(thread))
+            return EINTR;
+        begin_wait(&thread);
+        unlock_state();
+        int error = deadline ? pthread_cond_timedwait(&changed, mutex.native_handle(), deadline)
+                             : pthread_cond_wait(&changed, mutex.native_handle());
+        lock.unlock();
+        lock_state();
+        end_wait(&thread);
+        if (error) return error;
+        lock.lock();
+    }
+    return 0;
+}
+
+void Futex_wait::wake()
+{
+    std::lock_guard lock(mutex);
+    awakened = true;
+    pthread_cond_signal(&changed);
+}
+
+void Futex_wait::interrupt()
+{
+    std::lock_guard lock(mutex);
+    pthread_cond_signal(&changed);
 }
 
 int Wait_queue::wait(Thread_state &thread, timespec const *deadline, uint64_t signals)
@@ -424,7 +633,7 @@ void notify_control_change()
             || ((thread.pending_signals | thread.process->pending_signals) & entry->signals))
             entry->queue.notify();
     }
-    notify_shared_futex_interrupts();
+    notify_futex_interrupts();
 }
 
 void copy_guest_fx(void *destination, Execution_context const &execution, Registers const &r)
@@ -458,8 +667,8 @@ static void restart_interrupted_call(Thread_state &thread, Registers &r, uint64_
 namespace {
 enum class Entry { Syscall, Async_signal };
 
-// 共通の入口ロックは取らない。停止・終了・signalの発行と他スレッドの
-// phaseの観測は両ロック下。自分のphase更新と制御要求の確認には片方で足りる。
+// 停止・終了・signal の発行と他スレッドの phase の観測は Both で行う。
+// 通常入口では lifecycle の共有権だけで、自分の phase を公開できる。
 bool needs_control(Thread_state const &thread)
 {
     auto const &process = *thread.process;
@@ -488,10 +697,10 @@ long handle_entry(Thread_state &thread, Registers &r, Entry entry)
     // forkはGuestを安全点と見なさず、制御要求時には通常入口へ戻す。
     if (entry == Entry::Syscall && try_read_time(thread, r))
         return r.rax;
-    auto scope = entry == Entry::Syscall ? syscall_domain(r) : State_domain::Both;
-    lock_state(scope);
+    // 実行状態と制御要求だけをここで扱う。FD や写像の同期は各操作が選ぶ。
+    lock_state(entry == Entry::Syscall ? State_domain::Running : State_domain::Both);
     active_syscall = &thread;
-    thread.phase = Thread_phase::Syscall;
+    thread.phase.store(Thread_phase::Syscall, std::memory_order_release);
     thread.collect_cached_calls();
     check_process(thread);
     if (entry == Entry::Syscall && !thread.exited()) {
@@ -506,11 +715,11 @@ long handle_entry(Thread_state &thread, Registers &r, Entry entry)
         if (domain == State_domain::Both)
             deliver_signal(thread, r);
         if (!thread.exited())
-            thread.phase = Thread_phase::Guest;
+            thread.phase.store(Thread_phase::Guest, std::memory_order_release);
     }
     thread.refresh_id_cache();
-    active_syscall = nullptr;
     unlock_state();
+    active_syscall = nullptr;
     domain = State_domain::Both;
 
     // capcomp_finishはnative入口へ非局所復帰するので、TLSとロックを先に戻す。

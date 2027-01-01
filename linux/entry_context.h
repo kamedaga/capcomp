@@ -11,6 +11,7 @@
 #define CAPCOMP_CTX_FULL_FX 40
 #define CAPCOMP_CTX_NATIVE_FX 48
 #define CAPCOMP_FX_SIZE 512
+#define CAPCOMP_REGISTERS_SIZE 128
 #define CAPCOMP_FX_MXCSR 24
 #define CAPCOMP_FX_XMM 160
 #define CAPCOMP_CTX_STACK 560
@@ -45,7 +46,7 @@ struct alignas(16) Execution_context {
     Thread_state *thread = nullptr;
     bool full_fx = true;
     alignas(16) unsigned char native_fx[CAPCOMP_FX_SIZE]{};
-    alignas(16) unsigned char stack[65536]{};
+    alignas(16) unsigned char stack[65536];
     // 先頭はUTCB。通常はGS、ゲストがGSを使う場合は入口で一時的にFSから参照する。
     // PID=0は通常経路への復帰要求。fork先には親の入口をコピーせず、新PIDで初期化する。
     uintptr_t anchor[10]{};
@@ -58,7 +59,15 @@ struct alignas(16) Execution_context {
     uintptr_t fault_address = 0;
     uintptr_t fault_error = 0;
     bool page_fault = false;
+    void *pager = nullptr;
 
+    Execution_context() noexcept
+    {
+        // 最上部の保存フレームはFXSAVEが書かない予約領域も含めて初期化する。
+        // それより下はnativeの作業スタックで、使用前に全ページを触る必要はない。
+        constexpr size_t frame = CAPCOMP_REGISTERS_SIZE + CAPCOMP_FX_SIZE;
+        __builtin_memset(stack + sizeof(stack) - frame, 0, frame);
+    }
 };
 
 static_assert(std::is_standard_layout_v<Execution_context>, "入口の状態は固定配置である必要があります。");

@@ -51,15 +51,16 @@ void wait_briefly(int64_t nanoseconds)
     wait_state_change_until(deadline);
 }
 
-unsigned poll_events(Thread_state &thread, File_description *description)
+unsigned poll_events(Thread_state &thread, File_description *description,
+                     std::shared_ptr<File_ops> &busy)
 {
     if (!description)
         return Poll_invalid;
     auto const &file = *description->object;
     if (readiness_source(*description))
-        return readiness_events(*description);
+        return poll_readiness(*description, busy);
     if (file.epoll)
-        return epoll_events(*file.epoll);
+        return epoll_events(*file.epoll, busy);
     if (file.terminal) {
         Family_lock lock(*thread.process->family);
         auto &tty = lock.get().terminal;
@@ -89,8 +90,14 @@ static long poll_until(Thread_state &thread, Registers const &r, int64_t deadlin
         Readiness_source *source = nullptr;
         std::unique_ptr<Readiness_wait> wait;
     };
+    // 端末と epoll 自体の監視は、ほかの状態変更と共通の通知を使う。
+    // それ以外はこの poll が登録した監視元とシグナルだけで起床する。
+    Wait_queue events_changed;
     std::vector<Subscription> subscriptions;
+    bool global = false;
     for (;;) {
+        std::shared_ptr<File_ops> busy;
+        bool needs_global = false;
         int64_t wake = deadline;
         long ready = 0;
         for (size_t i = 0; i < r.rsi; ++i) {
@@ -98,10 +105,19 @@ static long poll_until(Thread_state &thread, Registers const &r, int64_t deadlin
             fd.returned = 0;
             if (fd.fd < 0)
                 continue;
-            unsigned events = poll_events(thread, thread.files->get(fd.fd));
+            auto file = thread.files->get(fd.fd);
+            if (file && (file->object->epoll || file->object->terminal))
+                needs_global = true;
+            unsigned events = poll_events(thread, file, busy);
+            if (busy) break;
             fd.returned = events & (uint16_t(fd.events) | Poll_error | Poll_hangup | Poll_invalid);
             if (fd.returned)
                 ++ready;
+        }
+        if (busy) {
+            State_release release;
+            std::lock_guard wait(*busy->event_mutex());
+            continue;
         }
         if (ready || now_ns(CLOCK_MONOTONIC) >= deadline) {
             // 待機中にcloseやmunmapが行われた可能性もある。返却時のguest範囲をもう一度確認する。
@@ -117,6 +133,10 @@ static long poll_until(Thread_state &thread, Registers const &r, int64_t deadlin
         }
         if (thread.process->group_exiting || signal_ready(thread))
             return -EINTR;
+        if (needs_global != global) {
+            subscriptions.clear();
+            global = needs_global;
+        }
         if (subscriptions.empty())
             subscriptions.resize(r.rsi);
         bool changed = false;
@@ -136,7 +156,7 @@ static long poll_until(Thread_state &thread, Registers const &r, int64_t deadlin
             subscription.file = std::move(file);
             subscription.source = source;
             if (source) {
-                subscription.wait = std::make_unique<Readiness_wait>(*source);
+                subscription.wait = std::make_unique<Readiness_wait>(*source, global ? nullptr : &events_changed);
                 long result = subscription.wait->start();
                 if (result < 0)
                     return result;
@@ -146,14 +166,17 @@ static long poll_until(Thread_state &thread, Registers const &r, int64_t deadlin
         // 登録前に到着したデータも、待機を開始する前に再確認する。
         if (changed)
             continue;
-        if (wake == INT64_MAX)
-            wait_state_change();
-        else {
+        if (wake == INT64_MAX) {
+            if (global) wait_state_change();
+            else events_changed.wait(thread);
+        } else {
             int64_t left = std::min(wake - now_ns(CLOCK_MONOTONIC), 86400 * Nanoseconds_per_second);
             if (left <= 0)
                 continue;
             int64_t until = now_ns(CLOCK_REALTIME) + left;
-            wait_state_change_until({until / Nanoseconds_per_second, until % Nanoseconds_per_second});
+            timespec timeout{until / Nanoseconds_per_second, until % Nanoseconds_per_second};
+            if (global) wait_state_change_until(timeout);
+            else events_changed.wait(thread, &timeout);
         }
     }
 }

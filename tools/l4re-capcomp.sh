@@ -19,6 +19,7 @@ cpus=${L4RE_CPUS:-1}
 [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || fail 'L4RE_JOBS must be a positive integer.'
 case "$selected_case" in
     all) image_entry=capcomp ;;
+    pool) image_entry=capcomp_pool ;;
     module) image_entry=capcomp_module ;;
     migration) image_entry=capcomp_migration; cpus=4 ;;
     dynamic) image_entry=capcomp_dynamic ;;
@@ -28,7 +29,7 @@ case "$selected_case" in
     shell) image_entry=capcomp_shell ;;
     dash) image_entry=capcomp_dash ;;
     exec) image_entry=capcomp_exec ;;
-    *) fail 'L4RE_CASE must be all, module, migration, dynamic, bypass-dynamic, busybox, sqlite, shell, dash, or exec.' ;;
+    *) fail 'L4RE_CASE must be all, pool, module, migration, dynamic, bypass-dynamic, busybox, sqlite, shell, dash, or exec.' ;;
 esac
 [[ -x "$kernel_dir/fiasco" && -f "$l4re_dir/Makefile" ]] || fail 'Build Fiasco and L4Re first: make l4re-build'
 mkdir -p "$work_dir" "$lab_dir/logs"
@@ -39,7 +40,13 @@ if [[ -x "$project_dir/build/musl/bin/musl-gcc" ]]; then
 fi
 cp "$project_dir/tests/l4re/files/"{public,secret}.txt "$work_dir/"
 
-if [[ "$selected_case" == migration ]]; then
+if [[ "$selected_case" == pool ]]; then
+    cp "$project_dir/tests/l4re/pool.cfg" "$work_dir/"
+    musl-gcc -static -no-pie -O2 -Wall -Wextra -Werror \
+        "$project_dir/tests/l4re/quota-linux.c" -o "$work_dir/quota-linux"
+    musl-gcc -static -no-pie -pthread -O2 -Wall -Wextra -Werror \
+        "$project_dir/tests/l4re/pool-linux.c" -o "$work_dir/pool-linux"
+elif [[ "$selected_case" == migration ]]; then
     test_dir="$project_dir/tests/l4re/migration"
     make -C "$test_dir" O="$l4re_dir" L4DIR="$source_dir" -j"$jobs"
     cp "$test_dir/migration.cfg" "$l4re_dir/bin/amd64_gen/l4f/migration-test" "$work_dir/"
@@ -62,6 +69,12 @@ else
     if [[ "$selected_case" == exec ]]; then
         musl-gcc -static -no-pie -O2 -Wall -Wextra -Werror -mno-red-zone \
             -o "$work_dir/exec-probe" "$project_dir/tests/l4re/exec-linux.c"
+        # Two amd64 entry points, one page apart: return 42 and invoke getpid.
+        printf '\xb8\x2a\x00\x00\x00\xc3' > "$work_dir/exec-code.bin"
+        truncate -s 4096 "$work_dir/exec-code.bin"
+        printf '\x90%.0s' {1..64} >> "$work_dir/exec-code.bin"
+        printf '\xb8\x27\x00\x00\x00\x0f\x05\xc3' >> "$work_dir/exec-code.bin"
+        truncate -s $((4096 + 512 * 1024)) "$work_dir/exec-code.bin"
         # execve must reach the ELF parser even when the source checkout has mode 0644.
         install -m 0755 "$project_dir/tests/l4re/files/public.txt" "$work_dir/public.txt"
         (cd "$work_dir" && timeout 20s env -i "$work_dir/exec-probe" native) \
@@ -74,7 +87,7 @@ else
             "$project_dir/tests/l4re/policy-linux.c"
         (cd "$project_dir/tests/l4re/files" && timeout 20s env -i "$work_dir/policy-linux" all success) \
             > "$work_dir/cap-ok.native.out"
-        for target in resources-linux pthread-linux; do
+        for target in resources-linux pthread-linux quota-linux; do
             musl-gcc -static -no-pie -O2 -Wall -Wextra -Werror -pthread \
                 -o "$work_dir/$target" "$project_dir/tests/l4re/$target.c"
             # 同じELFを先にLinuxでも実行し、fixtureや試験器の失敗を互換層の失敗と混同しない。
@@ -82,6 +95,7 @@ else
         done
     fi
     if [[ "$selected_case" == all || "$selected_case" == dynamic ]]; then
+        tar --format=ustar -cf "$work_dir/fixture.tar" -C "$work_dir" public.txt
         musl-gcc -shared -fPIC -O2 -Wall -Wextra -Werror -mno-red-zone \
             -Wl,-soname,libcapcomp-example.so -o "$work_dir/libcapcomp-example.so" \
             "$project_dir/tests/l4re/dynamic-library.c"

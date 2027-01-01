@@ -62,6 +62,7 @@ long supplementary_groups(Process_state &process, Registers const &r)
     auto &space = *process.address_space;
     auto bytes = (set ? n : identity.group_count) * sizeof(uint32_t);
     if (bytes) {
+        Guest_access access(space);
         if (set ? !space.readable(r.rsi, bytes) : !space.writable(r.rsi, bytes))
             return -EFAULT;
         auto buffer = reinterpret_cast<uint32_t *>(r.rsi);
@@ -125,6 +126,8 @@ void commit_id_change(Thread_state &thread, Id_change const &change)
         else if (ids.effective && !next.effective)
             cap.effective = cap.permitted;
     }
+    if (ids.effective != next.effective)
+        identity.dumpable = false;
     ids = next;
     auto &process = *thread.process;
     if (process.family) {
@@ -158,6 +161,7 @@ long identity_call(Thread_state &thread, Registers const &r)
         return ids.effective;
     if (r.rax == 118 || r.rax == 120) {
         auto &space = *process.address_space;
+        Guest_access access(space);
         for (auto pointer : {r.rdi, r.rsi, r.rdx})
             if (!space.writable(pointer, 4))
                 return -EFAULT;

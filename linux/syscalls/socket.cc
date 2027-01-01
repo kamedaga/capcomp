@@ -123,7 +123,17 @@ long add_peer_route(Socket_pair &socket, uint32_t peer, Transfer_caps &caps)
     return 0;
 }
 
-long accept_rights(Socket_pair &socket, l4_umword_t const *words, size_t count, Transfer_caps &caps)
+// 各回とも side, position, cap offset と FD のメタデータを送る。
+constexpr size_t Rights_header = 3;
+constexpr size_t rights_batch(size_t count)
+{
+    return std::min(Max_transfer_caps, (L4_UTCB_GENERIC_DATA_SIZE - Rights_header - Fd_words * count) / 2);
+}
+static_assert(rights_batch(Max_transferred_fds) > 0);
+
+long accept_rights(Socket_pair &socket, l4_umword_t const *words, size_t count, Transfer_caps &caps,
+                   size_t items,
+                   Reply_gates &reply_gates)
 {
     unsigned side = words[0];
     uint64_t position = words[1];
@@ -136,10 +146,31 @@ long accept_rights(Socket_pair &socket, l4_umword_t const *words, size_t count, 
             || ring.mark_count >= Socket_pair::Max_messages || recipient(socket, side) != socket.owner())
             return -EINVAL;
     }
+    size_t offset = words[2];
+    auto metadata = words + Rights_header;
+    size_t total = fd_cap_count(metadata, count);
+    auto &pending = socket.pending_rights[side];
+    if (!offset) {
+        pending.caps.clear();
+        pending.position = position;
+    }
+    if (position != pending.position || offset != pending.caps.size() || offset >= total
+        || items != std::min(total - offset, rights_batch(count)))
+        return -EINVAL;
+
+    std::vector<L4Re::Util::Unique_cap<void>> assembled;
+    if (items != total) {
+        for (size_t i = 0; i < items; ++i)
+            pending.caps.push_back(std::move(caps[i]));
+        if (offset + items < total)
+            return 0;
+        assembled.swap(pending.caps);
+    }
     Socket_pair::Received message{side, position, {}};
-    long result = decode_fds(words + 2, count, caps, 0,
+    auto const slots = assembled.empty() ? Cap_slots(caps) : Cap_slots(assembled);
+    long result = decode_fds(metadata, count, slots, 0,
                              socket.owner_id ? nullptr : socket.family, message.files,
-                             socket.owner_id ? Fd_transport::Independent : Fd_transport::Family);
+                             socket.owner_id ? Fd_transport::Stream : Fd_transport::Family, 0, &reply_gates);
     if (result < 0)
         return result;
     // 送信側のIPCが途中で失敗した位置を再利用した場合、古い受領capを残さない。
@@ -180,28 +211,31 @@ void *receive_rights(void *)
         }
         if (!l4_msgtag_has_error(tag)) {
             long result = -EINVAL;
-            L4::Cap<L4::Ipc_gate> reply_gate;
+            Reply_gates reply_gates;
             auto socket = find_socket(label & ~3ULL);
             size_t items = l4_msgtag_items(tag);
             unsigned words_count = l4_msgtag_words(tag);
-            if (socket && l4_msgtag_label(tag) == Rights_protocol && words_count >= 2 && !((words_count - 2) % Fd_words)) {
-                size_t count = (words_count - 2) / Fd_words;
-                if (count && count <= Max_transferred_fds && items <= caps.size()
-                    && items == fd_cap_count(words + 2, count))
-                    result = accept_rights(*socket, words, count, caps);
+            if (socket && l4_msgtag_label(tag) == Rights_protocol && words_count >= Rights_header
+                && !((words_count - Rights_header) % Fd_words)) {
+                size_t count = (words_count - Rights_header) / Fd_words;
+                if (count && count <= Max_transferred_fds && items <= caps.size())
+                    result = accept_rights(*socket, words, count, caps, items, reply_gates);
             }
             else if (socket && l4_msgtag_label(tag) == Route_protocol && words_count == 1 && items == 1)
                 result = add_peer_route(*socket, words[0], caps);
             else if (l4_msgtag_label(tag) == Connect_protocol || l4_msgtag_label(tag) == Datagram_protocol
                      || l4_msgtag_label(tag) == Socket_type_protocol)
-                result = named_socket_ipc(label & ~3ULL, tag, words, caps, reply_gate);
+                result = named_socket_ipc(label & ~3ULL, tag, words, caps, reply_gates[0]);
             auto mr = l4_utcb_mr()->mr;
             mr[0] = result;
             unsigned items_out = 0;
-            if (result >= 0 && reply_gate.is_valid()) {
-                mr[1] = l4_map_obj_control(0, L4_MAP_ITEM_MAP);
-                mr[2] = reply_gate.fpage(L4_CAP_FPAGE_RS).raw;
-                items_out = 1;
+            if (result >= 0) {
+                for (auto gate : reply_gates) {
+                    if (!gate.is_valid()) continue;
+                    mr[1 + 2 * items_out] = l4_map_obj_control(0, L4_MAP_ITEM_MAP);
+                    mr[2 + 2 * items_out] = gate.fpage(L4_CAP_FPAGE_RS).raw;
+                    ++items_out;
+                }
             }
             l4_ipc_reply(L4_INVALID_CAP, l4_utcb(), l4_msgtag(0, 1, items_out, 0), L4_IPC_NEVER);
         }
@@ -243,6 +277,21 @@ long forward_rights(Socket_pair &socket, uint32_t pid, unsigned side, uint64_t p
                     std::vector<std::shared_ptr<File_description>> const &files,
                     L4::Cap<L4Re::Mem_alloc> memory)
 {
+    if (files.empty() || files.size() > Max_transferred_fds)
+        return -EMSGSIZE;
+    // 同じ組の両端や dup は 1 本の配送先を共有する。
+    std::array<Socket_pair *, Max_transferred_fds> streams{};
+    size_t stream_count = 0;
+    for (auto const &file : files) {
+        auto pair = file->object->socket.get();
+        if (!pair) continue;
+        // Do not queue a reference to this socket in its own receive buffer.
+        if (pair == &socket || pid == socket.owner()) return -EOPNOTSUPP;
+        if (pair->type != Socket_stream) continue;
+        auto end = streams.begin() + stream_count;
+        if (std::find(streams.begin(), end, pair) == end)
+            streams[stream_count++] = pair;
+    }
     if (pid == socket.owner()) {
         socket.received.erase(std::remove_if(socket.received.begin(), socket.received.end(), [&](auto const &entry) {
             return entry.side == side && entry.position == position;
@@ -255,23 +304,61 @@ long forward_rights(Socket_pair &socket, uint32_t pid, unsigned side, uint64_t p
     if (route == socket.routes.end())
         return -EOPNOTSUPP;
     size_t caps = fd_cap_count(files);
-    if (caps > Max_transfer_caps || 2 + Fd_words * files.size() + 2 * caps > L4_UTCB_GENERIC_DATA_SIZE)
-        return -EMSGSIZE;
-    long prepared = prepare_fd_transfer(files, memory, socket.owner_id ? Fd_transport::Independent : Fd_transport::Family);
+    std::array<L4Re::Util::Unique_cap<L4::Ipc_gate>, Max_transferred_fds> replies;
+    for (size_t i = 0; i < stream_count; ++i) {
+        replies[i] = L4Re::Util::make_unique_cap<L4::Ipc_gate>();
+        if (!replies[i].is_valid()) return -ENOMEM;
+    }
+    long prepared = prepare_fd_transfer(files, memory, socket.owner_id ? Fd_transport::Stream : Fd_transport::Family);
     if (prepared < 0)
         return prepared;
     auto gate = route->gate.get();
+    size_t header = Rights_header + Fd_words * files.size();
+    // 状態ロックを外す前に各 FD の記述と cap を一度だけ確定する。
+    std::vector<l4_umword_t> packet(header + 2 * caps);
+    packet[0] = side;
+    packet[1] = position;
+    encode_fds(packet.data() + Rights_header, files);
+    write_fd_caps(packet.data() + header, files);
+    long result = 0;
     unlock_state();
-    auto mr = l4_utcb_mr()->mr;
-    mr[0] = side;
-    mr[1] = position;
-    encode_fds(mr + 2, files);
-    auto tag = l4_msgtag(Rights_protocol, 2 + Fd_words * files.size(), 0, 0);
-    append_fd_caps(mr, tag, files);
-    tag = l4_ipc_call(gate.cap(), l4_utcb(), tag,
-                      l4_timeout(l4_timeout_from_us(1000000), l4_timeout_from_us(1000000)));
-    long result = l4_msgtag_has_error(tag) ? -EIO : static_cast<long>(l4_utcb_mr()->mr[0]);
+    for (size_t offset = 0; offset < caps;) {
+        size_t n = std::min(caps - offset, rights_batch(files.size()));
+        auto mr = l4_utcb_mr()->mr;
+        packet[2] = offset;
+        std::memcpy(mr, packet.data(), header * sizeof(*mr));
+        std::memcpy(mr + header, packet.data() + header + 2 * offset, 2 * n * sizeof(*mr));
+        offset += n;
+        size_t reverse = offset == caps ? stream_count : 0;
+        auto br = l4_utcb_br();
+        br->bdr = 0;
+        for (size_t i = 0; i < reverse; ++i)
+            br->br[i] = replies[i].get().cap() | L4_RCV_ITEM_SINGLE_CAP;
+        br->br[reverse] = 0;
+        auto tag = l4_ipc_call(gate.cap(), l4_utcb(), l4_msgtag(Rights_protocol, header, n, 0),
+                               l4_timeout(l4_timeout_from_us(1000000), l4_timeout_from_us(1000000)));
+        if (l4_msgtag_has_error(tag) || l4_msgtag_words(tag) != 1) {
+            result = -EIO;
+            break;
+        }
+        result = static_cast<long>(mr[0]);
+        if (result < 0) break;
+        if (l4_msgtag_items(tag) != reverse) {
+            result = -EIO;
+            break;
+        }
+    }
     lock_state();
+    if (result < 0) return result;
+    for (size_t i = 0; i < stream_count; ++i) {
+        auto &routes = streams[i]->routes;
+        auto existing = std::find_if(routes.begin(), routes.end(),
+            [](auto const &entry) { return entry.pid == Delegated_owner; });
+        if (existing == routes.end())
+            routes.push_back({Delegated_owner, std::move(replies[i])});
+        else
+            existing->gate = std::move(replies[i]);
+    }
     return result;
 }
 
@@ -458,7 +545,8 @@ long transfer(Thread_state &thread, File_description &file, Io_vector const *vec
         };
         // 通常の送受信は共有リングのlockだけで完結する。FDと制御データの受渡し、
         // プロトコル固有の操作はruntime側の表を参照するので分離しない。
-        long step = !protocol && rights.empty() && !message && space.execution_threads > 1
+        bool data_only = !protocol && rights.empty() && (!message || !message->control_length);
+        long step = data_only && space.execution_threads > 1
             ? with_guest_memory(space, [&](Guest_access const &) { return transfer_ring(); })
             : transfer_ring();
         if (step <= 0) {
@@ -592,16 +680,37 @@ long create_socket_gate(L4Re::Util::Unique_cap<L4::Ipc_gate> &gate, uint64_t id)
 
 long ensure_socket_gate(Socket_pair &socket) { return ensure_gate(socket); }
 
+// 別々の sendmsg で同じ socketpair の端点を受け取った場合も、受信キューと
+// 通知先を共有する。送信元の PID や FD 番号ではなくリングの cap で識別する。
+std::shared_ptr<Socket_pair> imported_stream(L4::Cap<L4Re::Dataspace> page)
+{
+    auto task = L4Re::Env::env()->task();
+    for (auto const &entry : sockets) {
+        auto socket = entry.lock();
+        if (socket && socket->owner_id == Delegated_owner && socket->type == Socket_stream
+            && l4_error(task->cap_equal(page, socket->page.cap.get())) > 0)
+            return socket;
+    }
+    return {};
+}
+
 // 委譲後も SCM_RIGHTS の配送先を持てるよう両 Task で受信 gate を交換する。
 // 通常の read/write には共有リングだけを使う。
 long connect_delegated_stream(std::shared_ptr<Socket_pair> const &socket, uint32_t peer,
-                              L4Re::Util::Unique_cap<L4::Ipc_gate> gate)
+                              L4Re::Util::Unique_cap<L4::Ipc_gate> gate, L4::Cap<L4::Ipc_gate> *reply_gate)
 {
     if (!peer || peer == Delegated_owner || !gate.is_valid()) return -EINVAL;
     socket->id = allocate_socket_id();
     register_socket_pair(socket);
     long result = ensure_gate(*socket);
     if (result < 0) return result;
+    // SCM_RIGHTS is decoded on the socket receiver. Return the reverse
+    // route in the same IPC so simultaneous sends cannot wait on each other.
+    if (reply_gate) {
+        *reply_gate = socket->local_gate.get();
+        socket->routes.push_back({peer, std::move(gate)});
+        return 0;
+    }
     auto mr = l4_utcb_mr()->mr;
     mr[0] = Delegated_owner;
     mr[1] = l4_map_obj_control(0, L4_MAP_ITEM_MAP);
@@ -643,6 +752,10 @@ long Socket_pair::retain(uint32_t pid, unsigned side)
     Owner *available = nullptr;
     for (auto &owner : state().owners) {
         if (owner.pid == pid) {
+            // 新たに import したリングにはまだ id がない。既存の受信者と
+            // 別 Task が同じ所有者番号を共有しないよう、参照の追加と同じロックで判定する。
+            if (!id && type == Socket_stream && pid == Delegated_owner && (owner.refs[0] || owner.refs[1]))
+                return -EOPNOTSUPP;
             ++owner.refs[side];
             return 0;
         }
@@ -933,7 +1046,7 @@ long socket_message(Thread_state &thread, Registers const &r, bool write)
                 if (fd < 0 || !thread.files->get(fd))
                     return -EBADF;
                 auto file = thread.files->share(fd);
-                if (file->object->socket)
+                if (file->object->socket && named)
                     return -EOPNOTSUPP;
                 rights.push_back(file);
             }

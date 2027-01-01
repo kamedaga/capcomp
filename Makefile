@@ -37,6 +37,10 @@ check-scheduler:
 	$(CXX) -std=c++17 -O2 -Wall -Wextra -Werror -Ischeduler tests/scheduler-policy.cc -o build/check-scheduler
 	build/check-scheduler
 
+.PHONY: check-pool
+check-pool:
+	L4RE_CASE=pool L4RE_CPUS=6 bash tools/l4re-capcomp.sh check
+
 .PHONY: check-migration
 check-migration: check-scheduler
 	L4RE_CASE=migration bash tools/l4re-capcomp.sh check

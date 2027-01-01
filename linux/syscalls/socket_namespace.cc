@@ -138,7 +138,7 @@ long incoming_connection(Unix_socket &endpoint, l4_msgtag_t tag, l4_umword_t con
     if ((uint32_t(words[0]) & ~Wait_for_space) != endpoint.type)
         return -EPROTOTYPE;
     Unix_address peer;
-    if (l4_msgtag_items(tag) != Connection_caps || !read_ipc_address(words, 1, l4_msgtag_words(tag), peer))
+    if (l4_msgtag_items(tag) != Connection_caps || !read_ipc_address(words, 2, l4_msgtag_words(tag), peer))
         return -EINVAL;
     if (endpoint.pending.size() >= endpoint.backlog)
         return queue_waiter(endpoint, caps, 3, words[0] & Wait_for_space);
@@ -166,6 +166,8 @@ long incoming_connection(Unix_socket &endpoint, l4_msgtag_t tag, l4_umword_t con
     address->address = endpoint.address;
     address->peer = peer;
     address->peer_pid = words[0] >> 32;
+    address->peer_uid = uint32_t(words[1]);
+    address->peer_gid = words[1] >> 32;
     address->passcred = endpoint.passcred;
     description->object->unix_socket = std::move(address);
     register_socket_pair(pair);
@@ -362,7 +364,8 @@ long unix_socket_option(Thread_state &thread, Registers const &r)
         return 0;
     }
     // PIDは相手のshimの申告値。権限の判定は引き続きNamespaceとgateに委ねる。
-    uint32_t values[] = {endpoint ? endpoint->peer_pid : 0, Guest_uid, Guest_gid};
+    uint32_t values[] = {endpoint ? endpoint->peer_pid : 0, endpoint ? endpoint->peer_uid : Guest_uid,
+                         endpoint ? endpoint->peer_gid : Guest_gid};
     int64_t timeout[2];
     void const *data = values;
     uint32_t size = sizeof(int);
@@ -570,11 +573,14 @@ long connect_peer(Thread_state &thread, std::shared_ptr<File_description> const 
     bool blocking = !(__atomic_load_n(&file->status_flags(), __ATOMIC_RELAXED) & O_NONBLOCK);
     endpoint->connecting = true;
     auto local_address = endpoint->address;
+    auto const &identity = thread.process->identity;
+    uint64_t credentials = (uint64_t(identity.gid.effective) << 32) | identity.uid.effective;
     for (;;) {
         unlock_state();
         auto words = l4_utcb_mr()->mr;
         words[0] = (uint64_t(thread.process->pid) << 32) | endpoint->type | (blocking ? Wait_for_space : 0);
-        auto tag = l4_msgtag(Connect_protocol, write_ipc_address(words, 1, local_address), 0, 0);
+        words[1] = credentials;
+        auto tag = l4_msgtag(Connect_protocol, write_ipc_address(words, 2, local_address), 0, 0);
         add_cap(words, tag, pair->page.cap.get(), L4_CAP_FPAGE_RW);
         add_cap(words, tag, pair->event.page.cap.get(), L4_CAP_FPAGE_RW);
         add_cap(words, tag, pair->local_gate.get(), L4_CAP_FPAGE_RS);

@@ -4,22 +4,42 @@
 #include <l4/sys/types.h>
 #include <cstdint>
 #include <pthread.h>
+#include <mutex>
 #include <ctime>
 
 namespace Capcomp {
 struct Thread_state;
 struct Registers;
 
-// FilesはFD表・VFS・デバイス、Processは実行状態・signal・futexを保護する。
-// 両方から読む状態（写像・資格情報・スレッド一覧）の変更はFiles → Process順。
-// native受信側は担当を指定する。ゲストの一時解放・復帰では同じ組を取り直す。
-enum class State_domain { Both, Process, Files };
-State_domain syscall_domain(Registers const &r);
+// Files は従来の VFS と FD 表、Process は signal・待機・スレッド一覧を保護する。
+// Device は open ごとに独立。制御処理 (Both) だけは実行中のデバイス操作と合流する。
+// Running は実行中のスレッド自身だけを操作し、制御要求とだけ同期する。
+enum class State_domain { Both, Running, Process, Files, Device, Maps, Idle };
+void enter_state(State_domain requested);
 bool try_read_time(Thread_state &thread, Registers &r);
 void lock_state(State_domain domain);
 void lock_both_domains();
 
-// Filesからsignal判定や待機登録に入る短い区間だけProcessも保持する。
+// open の強参照を保持してから切り替える。IPC・条件待ち中は所有権を手放す。
+class Device_scope {
+    State_domain previous;
+public:
+    explicit Device_scope(std::mutex &mutex);
+    ~Device_scope();
+    Device_scope(Device_scope const &) = delete;
+    Device_scope &operator=(Device_scope const &) = delete;
+};
+
+// デバイス内から FD 表や監視一覧へアクセスする区間だけ取得する。
+class Files_guard {
+    bool acquired;
+public:
+    explicit Files_guard(bool needed = true);
+    ~Files_guard();
+    Files_guard(Files_guard const &) = delete;
+    Files_guard &operator=(Files_guard const &) = delete;
+};
+
 class Process_guard {
     bool acquired;
 public:

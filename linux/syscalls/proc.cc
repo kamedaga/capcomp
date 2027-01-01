@@ -133,9 +133,12 @@ long process_control(Thread_state &thread, Registers const &r)
         // execで追加できるLinux権限はない。現在のeffective集合とは独立。
         return r.rsi <= 40 ? 0 : -EINVAL;
     case 4: // PR_SET_DUMPABLE
-        return r.rsi ? -EINVAL : 0;
+        if (r.rsi > 1)
+            return -EINVAL;
+        thread.process->identity.dumpable = r.rsi;
+        return 0;
     case 3: // PR_GET_DUMPABLE
-        return 0; // core dumpは提供しない。
+        return thread.process->identity.dumpable;
     case 15: { // PR_SET_NAME
         decltype(thread.comm) name{};
         for (size_t i = 0; i + 1 < name.size(); ++i) {
@@ -186,6 +189,12 @@ long proc_link(Thread_state &thread, std::string const &name, std::string &targe
         auto &object = *file->object;
         if (object.ram_attrs || (object.kind == File_object::Kind::Directory && !object.path.empty())) {
             target = "/" + object.path;
+            if (file->bind_mount) {
+                auto const &[mount, source] = *file->bind_mount;
+                if (!object.path.compare(0, source.size(), source)
+                    && (object.path.size() == source.size() || object.path[source.size()] == '/'))
+                    target.replace(1, source.size(), mount);
+            }
             return 0;
         }
         if (object.kind == File_object::Kind::Memfd) {

@@ -6,6 +6,7 @@
 #include <climits>
 #include <cstring>
 #include <fcntl.h>
+#include <optional>
 
 namespace Capcomp {
 namespace {
@@ -43,6 +44,10 @@ Epoll_set::~Epoll_set()
 void Epoll_set::queue(std::shared_ptr<Epoll_watch> const &watch)
 {
     if (watch->active && watch->armed && !watch->queued) {
+        if (watch->delivering) {
+            watch->pending = true;
+            return;
+        }
         watch->queued = true;
         ready.push_back(watch);
         changed.notify();
@@ -116,12 +121,13 @@ long epoll_move_source(File_description &file, Readiness_source &source)
     return 0;
 }
 
-unsigned epoll_events(Epoll_set const &epoll)
+unsigned epoll_events(Epoll_set const &epoll, std::shared_ptr<File_ops> &busy)
 {
     for (auto const &watch : epoll.ready)
         if (watch->active && watch->armed)
             if (auto file = watch->file.lock()) {
-                unsigned events = readiness_events(*file);
+                unsigned events = poll_readiness(*file, busy);
+                if (busy) return 0;
                 if (events & (watch->events | Always))
                     return 1;
             }
@@ -212,10 +218,12 @@ static long wait_epoll_events(Thread_state &thread, Registers const &r)
         return -EINVAL;
     auto &space = *thread.process->address_space;
     size_t bytes = size_t(maxevents) * sizeof(Epoll_event);
+    Device_scope consumer(epoll->delivery);
     int timeout = r.r10;
     int64_t deadline = timeout < 0 ? INT64_MAX : now_ns(CLOCK_MONOTONIC) + int64_t(timeout) * 1000000;
     for (;;) {
-        if (!space.writable(r.rsi, bytes))
+        std::optional<Files_guard> files(std::in_place);
+        if (!Guest_access(space).output(r.rsi, bytes))
             return -EFAULT;
         // 最短のtimer期限まで直接眠る。専用threadや周期的な確認は不要。
         int64_t wake = deadline;
@@ -239,29 +247,52 @@ static long wait_epoll_events(Thread_state &thread, Registers const &r)
                 wake = std::min(wake, timer.deadline);
         }
         std::vector<std::shared_ptr<Epoll_watch>> delivered;
-        while (!epoll->ready.empty() && delivered.size() < size_t(maxevents)) {
+        std::vector<Epoll_event> output;
+        bool rescan = false;
+        while (!epoll->ready.empty() && output.size() < size_t(maxevents)) {
             auto watch = epoll->ready.front();
             epoll->ready.pop_front();
             watch->queued = false;
             auto file = watch->file.lock();
             if (!file || !watch->active || !watch->armed)
                 continue;
-            unsigned events = readiness_events(*file);
+            auto &ops = file->object->ops;
+            auto mutex = ops ? ops->event_mutex() : nullptr;
+            unsigned events;
+            if (mutex) {
+                // デバイスからの通知順は device → Files。逆順には待たない。
+                rescan = true;
+                files.reset();
+                std::lock_guard lock(*mutex);
+                files.emplace();
+                if (!watch->active || !watch->armed || watch->queued)
+                    continue;
+                events = ops->events();
+            } else
+                events = readiness_events(*file);
             events &= watch->events | Always;
             if (!events)
                 continue;
-            Epoll_event output{events, watch->data};
-            std::memcpy(reinterpret_cast<void *>(r.rsi + delivered.size() * sizeof(output)), &output, sizeof(output));
+            // copy_out 中の再通知は次の配送へ。MOD による再設定も失わない。
+            watch->delivering = true;
+            if (watch->events & One_shot) watch->armed = false;
+            output.push_back({events, watch->data});
             delivered.push_back(watch);
-            if (watch->events & One_shot)
-                watch->armed = false;
         }
-        // LTでは準備済みのfdを次回も返す。同じwaitの中では一度だけ返す。
-        for (auto const &watch : delivered)
-            if (!(watch->events & Edge))
-                epoll->queue(watch);
-        if (!delivered.empty())
-            return delivered.size();
+        if (!output.empty()) {
+            files.reset();
+            bool copied = Guest_access(space).copy_out(r.rsi, output.data(), output.size() * sizeof(Epoll_event));
+            files.emplace();
+            for (auto const &watch : delivered) {
+                watch->delivering = false;
+                if (!copied) watch->armed = true;
+                if (!copied || watch->pending || !(watch->events & Edge))
+                    epoll->queue(watch);
+                watch->pending = false;
+            }
+            return copied ? long(output.size()) : -EFAULT;
+        }
+        if (rescan) continue;
         if (thread.process->group_exiting || signal_ready(thread))
             return -EINTR;
         if (wake == INT64_MAX)

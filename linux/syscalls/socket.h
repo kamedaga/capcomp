@@ -65,6 +65,13 @@ struct Socket_pair {
     L4Re::Util::Unique_cap<L4::Ipc_gate> local_gate;
     std::vector<Route> routes;
     std::vector<Received> received;
+    // ring.pending は送信を片方向ごとに直列化する。受信途中の cap は
+    // 共有リングに置かず、最後の IPC までこの Task だけが保持する。
+    struct Pending_rights {
+        uint64_t position = 0;
+        std::vector<L4Re::Util::Unique_cap<void>> caps;
+    };
+    Pending_rights pending_rights[2];
     State &state() { return *reinterpret_cast<State *>(page.data); }
     long retain(uint32_t pid, unsigned side);
     void release(uint32_t pid, unsigned side);
@@ -83,9 +90,10 @@ uint64_t allocate_socket_id();
 long create_socket_gate(L4Re::Util::Unique_cap<L4::Ipc_gate> &gate, uint64_t id);
 void register_socket_pair(std::shared_ptr<Socket_pair> const &socket);
 long ensure_socket_gate(Socket_pair &socket);
+std::shared_ptr<Socket_pair> imported_stream(L4::Cap<L4Re::Dataspace> page);
 constexpr uint32_t Delegated_owner = UINT32_MAX - 1;
 long connect_delegated_stream(std::shared_ptr<Socket_pair> const &, uint32_t,
-                              L4Re::Util::Unique_cap<L4::Ipc_gate>);
+                              L4Re::Util::Unique_cap<L4::Ipc_gate>, L4::Cap<L4::Ipc_gate> *reply_gate);
 std::shared_ptr<File_description> make_socket_description(std::shared_ptr<Socket_pair> const &socket, unsigned side, unsigned flags);
 long shutdown_socket(Thread_state &thread, Registers const &r);
 long make_packet_channel(Thread_state &, std::shared_ptr<File_description> (&ends)[2],

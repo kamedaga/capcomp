@@ -410,6 +410,55 @@ static void check_threaded_exec(char const *program)
     puts("PASS: Leader and worker exec, rollback and TID handoff.");
 }
 
+// 親の実行写像を維持したまま、子はexecのたびに同じ区間を開き直す。
+enum { Code_size = 512 * 1024 };
+
+static void check_jit(void)
+{
+    struct timespec before, after;
+    require(!clock_gettime(CLOCK_MONOTONIC_RAW, &before), "raw monotonic clock");
+    int rw = PROT_READ | PROT_WRITE;
+    int rx = PROT_READ | PROT_EXEC;
+    unsigned char *code = mmap(NULL, 8192, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(code != MAP_FAILED, "allocate JIT pages");
+    unsigned char function[] = {0xb8, 7, 0, 0, 0, 0xc3}; // mov eax,7; ret
+    memcpy(code, function, sizeof(function));
+    memcpy(code + 4096, function, sizeof(function));
+    require(!mprotect(code, 8192, rx), "publish JIT pages");
+    for (int value = 8; value <= 10; ++value) {
+        require(!mprotect(code, 4096, rw), "reopen JIT page");
+        code[1] = value;
+        require(!mprotect(code, 4096, rx), "republish JIT page");
+        require(((int (*)(void))code)() == value && ((int (*)(void))(code + 4096))() == 7,
+                "updated JIT code and untouched neighbour");
+    }
+    require(!munmap(code, 8192), "release JIT pages");
+    require(!clock_gettime(CLOCK_MONOTONIC_RAW, &after) &&
+            (after.tv_sec > before.tv_sec ||
+             (after.tv_sec == before.tv_sec && after.tv_nsec >= before.tv_nsec)), "raw time advanced");
+}
+
+static void *map_code(void)
+{
+    int fd = open("exec-code.bin", O_RDONLY);
+    require(fd >= 0, "open code fixture");
+    int rx = PROT_READ | PROT_EXEC;
+    void *code = mmap(NULL, Code_size, rx, MAP_PRIVATE, fd, 4096);
+    require(code != MAP_FAILED && ((int (*)(void))code)() == getpid(), "mapped getpid");
+    require(!mprotect(code, Code_size, PROT_READ) && !mprotect(code, Code_size, rx)
+            && ((int (*)(void))code)() == getpid(), "restore execute permission");
+
+    // 同じ長さでも別のoffsetにあるコードと、書換え前のファイル本体を混同しない。
+    void *other = mmap(NULL, Code_size, rx, MAP_PRIVATE, fd, 0);
+    require(other != MAP_FAILED && ((int (*)(void))other)() == 42, "different code offset");
+    require(!munmap(other, Code_size), "unmap other code");
+    unsigned char raw[2];
+    require(pread(fd, raw, 2, 4096 + 64 + 5) == 2 && raw[0] == 0x0f && raw[1] == 0x05,
+            "unmodified syscall in file");
+    require(!close(fd), "close code fixture");
+    return code;
+}
+
 int main(int argc, char **argv)
 {
     char const *program = argc == 2 && !strcmp(argv[1], "native") ? argv[0] : "/bin/exec-probe";
@@ -433,6 +482,7 @@ int main(int argc, char **argv)
     }
     large_bss[sizeof(large_bss) - 1] = 42;
     if (argc == 5) {
+        require(!munmap(map_code(), Code_size), "release remapped code after exec");
         int fd = atoi(argv[3]), closed = atoi(argv[4]);
         require(getpid() == atoi(argv[2]) && tls_value == 7 && large_bss[0] == 0, "PID retained, TLS and BSS reset");
         require(getenv("PROBE") && !strcmp(getenv("PROBE"), "from-exec"), "environment copied");
@@ -474,6 +524,8 @@ int main(int argc, char **argv)
         puts("PASS: Exec preparation failure preserved the old image.");
         return 0;
     }
+    check_jit();
+    puts("PASS: Private JIT pages can be edited and republished.");
     check_concurrent_children();
     check_threaded_exec(program);
     check_page_permissions();
@@ -510,6 +562,7 @@ int main(int argc, char **argv)
     sigset_t mask;
     sigemptyset(&action.sa_mask); sigemptyset(&mask); sigaddset(&mask, SIGUSR2);
     require(sigaction(SIGUSR1, &action, 0) == 0 && sigprocmask(SIG_BLOCK, &mask, 0) == 0, "prepare signal state");
+    void *code = map_code();
     pid_t child = fork();
     require(child >= 0, "fork");
     if (!child) {
@@ -523,6 +576,7 @@ int main(int argc, char **argv)
     }
     int status;
     require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 23, "reap exec child");
+    require(((int (*)(void))code)() == getpid() && !munmap(code, Code_size), "parent code after exec");
     char byte;
     require(tls_value == 99 && fcntl(7, F_GETFD) == FD_CLOEXEC && (fcntl(fd, F_GETFL) & O_NONBLOCK)
             && read(fd, &byte, 1) == 1 && byte == 'i',

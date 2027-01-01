@@ -14,6 +14,7 @@ struct Guest_identity {
     Ids uid{Guest_uid, Guest_uid, Guest_uid};
     Ids gid{Guest_gid, Guest_gid, Guest_gid};
     bool keep_caps = false;
+    bool dumpable = true; // ゲストの属性のみ。ホストへのコア出力は行わない。
     uint32_t group_count = 0;
     uint32_t groups[64]{};
 };

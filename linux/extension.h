@@ -1,6 +1,7 @@
 #pragma once
 #include <l4/sys/types.h>
 #include "../include/capcomp.h"
+#include "syscalls/execution.h"
 #include <array>
 #include <memory>
 #include <cstdint>
@@ -12,11 +13,13 @@ struct Thread_state;
 struct Registers;
 struct Linux_stat;
 struct File_ops;
+struct File_description;
+struct Memory_backing;
 using Environment = std::vector<std::string>;
 using Syscall = long (*)(Thread_state &, Registers &);
 
 // コンストラクタで登録する。同じ番号を複数のモジュールが所有することはできない。
-void register_syscall(unsigned number, Syscall handler);
+void register_syscall(unsigned number, Syscall handler, State_domain state = State_domain::Both);
 // 検査済みの呼出しを標準実装へ渡す。再ディスパッチはしない。
 long linux_syscall(Thread_state &thread, Registers &r);
 
@@ -34,14 +37,25 @@ struct Guest_setup {
     uint64_t settings = 0;
     size_t index = 0;
     Guest_setup *next = nullptr;
-    std::shared_ptr<File_ops> (*restore_file)(l4_cap_idx_t) = nullptr;
+    std::shared_ptr<File_ops> (*restore_file)(l4_cap_idx_t, std::string const *directory) = nullptr;
+    uint32_t file_protocol = 0;
+    long (*restore_mapping)(Memory_backing &, l4_cap_idx_t) = nullptr;
+    struct File_receiver {
+        uint32_t protocol;
+        long (*receive)(File_description &, l4_cap_idx_t, uint32_t pid);
+        bool scm_rights = false;
+    };
+    std::vector<File_receiver> file_receivers{};
     // 0 は標準処理に委譲、1 は取得済み、負数は errno。
-    long (*stat)(Thread_state &, std::string const &, Linux_stat &) = nullptr;
+    long (*stat)(Thread_state &, std::string const &, Linux_stat &, bool nofollow) = nullptr;
     long (*proc_text)(Thread_state &, std::string const &, std::string &) = nullptr;
 };
 long module_proc_text(Thread_state &, std::string const &, std::string &);
-long module_stat(Thread_state &, std::string const &, Linux_stat &);
-std::shared_ptr<File_ops> restore_file(unsigned module, l4_cap_idx_t);
+long module_stat(Thread_state &, std::string const &, Linux_stat &, bool nofollow);
+std::shared_ptr<File_ops> restore_file(unsigned module, l4_cap_idx_t, std::string const *directory = nullptr);
+long restore_mapping(uint32_t protocol, Memory_backing &, l4_cap_idx_t);
+bool accepts_scm_rights(uint32_t protocol);
+long receive_file(uint32_t protocol, File_description &, l4_cap_idx_t, uint32_t pid);
 void register_setup(Guest_setup &setup);
 int module_option(int argc, char **argv, bool &verbose);
 Module_settings module_settings();

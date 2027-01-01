@@ -1,6 +1,7 @@
 #pragma once
 
 #include "elf_image.h"
+#include "local_pages.h"
 #include "syscalls/syscalls.h"
 #include "state.h"
 #include "device.h"
@@ -96,10 +97,13 @@ struct File_object {
     File_object(File_object const &) = delete;
     File_object &operator=(File_object const &) = delete;
     Kind kind = Kind::Regular;
+    uint64_t modify_time = 0;
     std::vector<std::string> directory_entries;
     uint8_t entry_type = 8; // DT_REG
     bool terminal = false;
     bool named_file = false;
+    // 子に渡されたfdは、子の公開namespaceで開いたとは限らない。
+    bool local_immutable = false;
     // ディレクトリの相対参照と、unlink 後も開いている RAM ファイルの名前。
     std::string path;
     std::shared_ptr<Ram_attributes> ram_attrs;
@@ -144,16 +148,25 @@ struct Registers {
     uint64_t r11;
     uint64_t flags;
 };
-static_assert(sizeof(Registers) == 128, "アセンブリの保存フレームと一致する必要があります。");
+static_assert(sizeof(Registers) == CAPCOMP_REGISTERS_SIZE, "アセンブリの保存フレームと一致する必要があります。");
 static_assert(offsetof(Registers, rcx) == 104, "RCXの復元位置と一致する必要があります。");
 static_assert(offsetof(Registers, flags) == 120, "フラグの復元位置と一致する必要があります。");
 
 // clone・fork・シグナルフレームには常に完全なFXSAVE64形式を渡す。
 void copy_guest_fx(void *destination, Execution_context const &execution, Registers const &r);
 
+struct Commit_charge {
+    L4Re::Util::Unique_cap<L4::Factory> token;
+    size_t available = 0;
+    bool inherited = false;
+};
+using Reservation = std::shared_ptr<Commit_charge>;
 struct Memory_slab;
 using Memory_slabs = std::array<std::shared_ptr<Memory_slab>, 64>;
 struct Memory_slab {
+    // 予約を所有するのは各写像。空のslabを保持してもquotaを消費しない。
+    std::weak_ptr<Commit_charge> current;
+    long reserve(size_t bytes, Reservation &charge);
     static constexpr size_t Small_bytes = 1024 * 1024;
     // 大きなprivate写像には、必要なページだけを確保する。
     static constexpr size_t Large_bytes = 32 * Small_bytes;
@@ -176,13 +189,19 @@ private:
 class Dataspace_pool;
 struct Shared_futex;
 struct Memory_backing {
+    std::unique_ptr<Local_pages> local;
     ~Memory_backing();
+    Reservation reservation;
     size_t size = 0;
     bool file = false;
     bool read_only = false;
+    // 不変ファイルから直接準備した実行コードだけに付ける。0は再利用不可。
+    uint64_t code_inode = 0;
     bool memfd = false;
     bool memfd_published = false;
-    // 未公開の memfd の確保容量。size は mmap や fork に見せる論理長のページ丸め。
+    bool delegated_file = false;
+    std::shared_ptr<File_mapping> mapped_file;
+    // memfd の確保容量。size は mmap や fork に見せる論理長のページ丸め。
     size_t memfd_capacity = 0;
     // vforkへ渡した実体は、別Taskの写像をこの管理表だけでは把握できない。
     bool externally_shared = false;
@@ -219,7 +238,9 @@ public:
     // 空のslabの保持は1 MiBまで。使用中の実体はallocatorのquota内で増やせる。
     long take(Memory_backing &backing, L4::Cap<L4Re::Mem_alloc> memory, bool &reused,
               bool parallel = false);
+    std::weak_ptr<Commit_charge> private_charge;
     bool reclaim();
+    void retire() { _slabs.reset(); }
 private:
     friend struct Memory_backing;
     static constexpr unsigned Staging_order = L4_PAGESHIFT + 5;
@@ -269,6 +290,8 @@ struct Address_space {
     Loaded_elf interpreter;
     std::vector<std::unique_ptr<Region>> regions;
     ~Address_space();
+    void release_mappings();
+    void retire_task();
     // 低位に広い連続領域を必要とするVMだけ、ELF配置前に予約の下限を下げる。
     void set_mmap_start(uintptr_t start)
     {
@@ -307,15 +330,17 @@ struct Address_space {
     uintptr_t entry() const { return interpreter.image.count ? interpreter.entry() : main_elf.entry(); }
 };
 
+long register_direct_page(Address_space &space, Guest_mapping const &mapping);
 long attach_mapping(Address_space &space, Guest_mapping const &mapping, bool for_fork = false);
 long change_mappings(Address_space &space, uintptr_t address, size_t size, Mapping_layout<Memory_backing>::Edit edit,
                      bool reclaim_replaced = false);
 long copy_private_mapping(Address_space &space, Guest_mapping &mapping, bool parallel);
+enum class Code_policy { Rewrite, Verify_only };
 long prepare_executable(Address_space &space, Guest_mapping &mapping, bool unpublished, bool parallel = false,
-                        size_t code_start = 0);
+                        size_t code_start = 0, Code_policy policy = Code_policy::Rewrite);
 long rewrite_ibt(unsigned char *code, std::vector<size_t> const &sites);
 inline bool verbose_startup = true;
-long rewrite_syscalls(unsigned char *code, size_t size);
+long rewrite_syscalls(unsigned char *code, size_t size, Code_policy policy = Code_policy::Rewrite);
 
 struct File_namespace {
     std::string privileged_xattr;
@@ -325,6 +350,7 @@ struct File_namespace {
     // 不変な公開ファイルのstatは本体を解放しても再利用する。異なる公開範囲の子には複製しない。
     struct Metadata {
         size_t size;
+        uint64_t modify_time;
         uint32_t mode;
         // キャッシュを出た後も、別のfdが開いている間は再展開を省く。
         std::weak_ptr<File_object> live;
@@ -337,12 +363,18 @@ struct File_namespace {
     size_t cache_bytes = Small_file_bytes;
     std::shared_ptr<File_object> cached(std::string const &name) const;
     void remember(std::string const &name, std::shared_ptr<File_object> const &file);
+    void inherit_code(Address_space const &space);
+    std::shared_ptr<Memory_backing> find_code(uint64_t inode, size_t offset, size_t size) const;
     bool clear_cache();
+    void retire_cache();
 private:
     struct Cache_entry {
         std::string name;
         std::shared_ptr<File_object> file;
+        std::shared_ptr<Memory_backing> code;
+        size_t offset = 0;
     };
+    void insert_cache(Cache_entry entry);
     // fd数とは別に保持する参照なので、件数とページ単位の写像容量を両方制限する。
     std::array<Cache_entry, Cache_entries> _cache{};
     size_t _cached_bytes = 0;

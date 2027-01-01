@@ -14,9 +14,11 @@ module[nostrip] linux-comp.so
 module resources-linux
 module policy-linux
 module pthread-linux
+module quota-linux
 module dynamic-hello
 module ld-musl-x86_64.so.1
 module libcapcomp-example.so
+module fixture.tar
 module public.txt
 module secret.txt
 module dynamic-bypass
@@ -33,6 +35,7 @@ module[nostrip] linux-comp.so
 module dynamic-hello
 module ld-musl-x86_64.so.1
 module libcapcomp-example.so
+module fixture.tar
 
 entry capcomp_bypass_dynamic
 roottask moe rom/capcomp.cfg bypass-dynamic
@@ -98,6 +101,7 @@ module scheduler-proxy
 module capcomp-runtime
 module[nostrip] linux-comp.so
 module exec-probe
+module exec-code.bin
 module public.txt
 
 entry capcomp_dash
@@ -129,3 +133,14 @@ module ned
 module migration.cfg
 module scheduler-proxy
 module migration-test
+
+entry capcomp_pool
+roottask moe rom/pool.cfg
+module l4re
+module ned
+module pool.cfg
+module capcomp-memory
+module capcomp-runtime
+module[nostrip] linux-comp.so
+module pool-linux
+module quota-linux

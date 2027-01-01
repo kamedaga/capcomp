@@ -41,7 +41,7 @@ bool redirect_guest(Thread_state &thread)
     if (thread.phase != Thread_phase::Guest)
         return true;
     auto cap = __atomic_load_n(&thread.native_thread, __ATOMIC_ACQUIRE);
-    if (!cap)
+    if (!cap || fault_in_progress(thread.execution))
         return false;
 
     uintptr_t park = reinterpret_cast<uintptr_t>(capcomp_park);

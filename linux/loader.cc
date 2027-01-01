@@ -29,14 +29,14 @@ int collect_site(size_t offset, capcomp_site_kind kind, void *context)
 
 }
 
-long rewrite_syscalls(unsigned char *code, size_t size)
+long rewrite_syscalls(unsigned char *code, size_t size, Code_policy policy)
 {
     Patch_plan plan;
     capcomp_scan_stats stats;
     if (capcomp_scan(code, size, collect_site, &plan, &stats))
         return -L4_EIO;
     // Linuxと違い、見送った命令をホストLinuxに処理してもらうことはできない。
-    if (plan.uncertain)
+    if (plan.uncertain || (policy == Code_policy::Verify_only && !plan.sites.empty()))
         return -ENOEXEC;
     // 走査中の変更は後続の収束判定を変えるため、全候補の判定後に書き換える。
     if (use_ibtpoline) {

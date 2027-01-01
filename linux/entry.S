@@ -3,7 +3,7 @@
 
 /* 保存順序はruntime.hのRegistersと一致させる。命令列を変えず、復元位置を明示する。 */
 .equ Fx_state_size, CAPCOMP_FX_SIZE
-.equ Registers_size, 128
+.equ Registers_size, CAPCOMP_REGISTERS_SIZE
 .equ Register_rcx, 104
 .equ Register_r11, 112
 .equ Register_flags, 120

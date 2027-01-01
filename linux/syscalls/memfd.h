@@ -17,12 +17,14 @@ struct Memfd_header {
     uint32_t seals;
     uint32_t published;
     uint32_t next_owner;
+    uint64_t shared_capacity = 0;
     char name[250]{};
 };
 Memfd_header &memfd_header(Memory_backing const &backing);
 size_t memfd_size(Memory_backing const &backing);
 bool memfd_writable(Memory_backing const &backing);
 bool memfd_export_read_only(Memory_backing const &backing, bool inherit_mapping);
+long prepare_ram_transfer(File_object &file, L4::Cap<L4Re::Mem_alloc> memory);
 long publish_memfd(Memory_backing &backing);
 long make_ram_file(Address_space &space, char const *name, size_t length, uint32_t seals, std::shared_ptr<File_object> &file);
 long reset_ram_file(Thread_state &thread, File_object &file);

@@ -152,6 +152,7 @@ long Readiness_source::prepare()
                 return result;
         }
         irqs = std::move(created);
+        observed.store(true, std::memory_order_release);
     }
     if (watches.empty() && !waiters)
         return 0;
@@ -162,6 +163,7 @@ void Readiness_source::restore(Readiness_state &state, Readiness_caps received)
 {
     shared = &state;
     irqs = std::move(received);
+    observed.store(true, std::memory_order_release);
 }
 
 long Readiness_source::subscribe(std::shared_ptr<Epoll_watch> const &watch)
@@ -171,6 +173,7 @@ long Readiness_source::subscribe(std::shared_ptr<Epoll_watch> const &watch)
         return result;
     watch->source = this;
     watches.push_back(watch);
+    observed.store(true, std::memory_order_release);
     return 0;
 }
 
@@ -180,35 +183,51 @@ void Readiness_source::unsubscribe(Epoll_watch const *watch)
         auto existing = entry.lock();
         return !existing || existing.get() == watch;
     }), watches.end());
-    if (watches.empty() && !waiters)
+    if (watches.empty() && !waiters) {
+        observed.store(published(), std::memory_order_release);
         unbind();
+    }
 }
 
-long Readiness_source::acquire_waiter()
+long Readiness_source::acquire_waiter(Wait_queue *queue)
 {
     long result = bind();
-    if (result >= 0)
-        ++waiters;
-    return result;
+    if (result < 0) return result;
+    ++waiters;
+    observed.store(true, std::memory_order_release);
+    if (queue) pollers.push_back(queue);
+    return 0;
 }
 
-void Readiness_source::release_waiter()
+void Readiness_source::release_waiter(Wait_queue *queue)
 {
-    if (!--waiters && watches.empty())
+    // 同一の open を複数の fd で監視する場合、登録も fd ごとに取り消す。
+    if (queue)
+        pollers.erase(std::find(pollers.begin(), pollers.end(), queue));
+    if (!--waiters && watches.empty()) {
+        observed.store(published(), std::memory_order_release);
         unbind();
+    }
+}
+
+void Readiness_source::wake_pollers()
+{
+    for (auto queue : pollers)
+        queue->notify();
 }
 
 long Readiness_wait::start()
 {
     if (active)
         return 0;
-    long result = source.acquire_waiter();
+    long result = source.acquire_waiter(queue);
     active = result >= 0;
     return result;
 }
 
 void Readiness_source::queue_local(uint32_t events)
 {
+    wake_pollers();
     for (auto const &entry : watches)
         if (auto watch = entry.lock())
             epoll_notify(watch, events);
@@ -216,6 +235,10 @@ void Readiness_source::queue_local(uint32_t events)
 
 void Readiness_source::notify(uint32_t events)
 {
+    // 登録側は購読後に必ず状態を再検査する。外部 Task に公開した IRQ は
+    // この Task に監視者がいないときも通知する。
+    if (!observed.load(std::memory_order_acquire)) return;
+    Files_guard files;
     queue_local(events);
     if (published())
         for (size_t i = 0; i < irqs.size(); ++i)
@@ -224,16 +247,18 @@ void Readiness_source::notify(uint32_t events)
                 __atomic_fetch_or(&shared->pending[i], events, __ATOMIC_RELEASE);
                 irqs[i]->trigger();
             }
-    if (!watches.empty() || waiters)
+    if (!watches.empty() || waiters != pollers.size())
         notify_state_change();
 }
 
 void Readiness_source::received()
 {
-    uint32_t events = device.is_valid() ? Ready_read : __atomic_exchange_n(&shared->pending[slot], 0, __ATOMIC_ACQ_REL);
+    auto pending = device.is_valid() ? device_pending : &shared->pending[slot];
+    uint32_t events = pending ? __atomic_exchange_n(pending, 0, __ATOMIC_ACQ_REL) : Ready_read;
     queue_local(events);
     bound->unmask();
-    notify_state_change();
+    if (!watches.empty() || waiters != pollers.size())
+        notify_state_change();
 }
 
 Readiness_source *readiness_source(File_description &file)
@@ -254,6 +279,19 @@ Readiness_source *readiness_source(File_description &file)
     if (object.unix_socket)
         return &object.unix_socket->readiness;
     return nullptr;
+}
+
+// Files の内側からデバイスのロックを待つと通知側と逆順になる。
+// 競合した場合は待つ対象を保持し、呼出し側で Files を離してから待つ。
+unsigned poll_readiness(File_description &file, std::shared_ptr<File_ops> &busy)
+{
+    auto &ops = file.object->ops;
+    auto mutex = ops ? ops->event_mutex() : nullptr;
+    if (!mutex) return readiness_events(file);
+    std::unique_lock lock(*mutex, std::try_to_lock);
+    if (lock) return ops->events();
+    busy = ops;
+    return 0;
 }
 
 unsigned readiness_events(File_description &file)

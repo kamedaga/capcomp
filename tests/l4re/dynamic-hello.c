@@ -96,6 +96,16 @@ static void check_file_faults(void)
     require(!munmap(shared, len) && !munmap(copy, len), "unmap split file");
 }
 
+// アーカイブ内の名前を親と子で別々に解決する。継承FDだけでは検査できない。
+static void check_archive(void)
+{
+    int fd = open("/public.txt", O_RDONLY);
+    char text[8];
+    require(fd >= 0 && read(fd, text, sizeof(text)) == sizeof(text)
+            && !memcmp(text, "public!\n", sizeof(text)) && !close(fd), "read archive member");
+    require(open("/secret.txt", O_RDONLY) == -1 && errno == ENOENT, "unpublished member");
+}
+
 // 同じROMを直接RWで開く場合と、後でRからRWへ変更する場合を比較する。
 static void check_file_cow(void)
 {
@@ -121,9 +131,11 @@ static void check_file_cow(void)
     require(pread(fd, &original, 1, Page) == 1 && original == first
             && pread(fd, &original, 1, st.st_size - 1) == 1 && original == last
             && !close(fd), "private writes leave file intact");
+    check_archive();
     pid_t pid = fork();
     require(pid >= 0, "fork private file");
     if (!pid) {
+        check_archive();
         require(direct[0] == (first ^ 1) && later[len - 1] == (last ^ 1), "inherit private writes");
         direct[0] = first;
         later[0] = first ^ 2;
@@ -541,6 +553,9 @@ int main(int argc, char **argv)
         require(prctl(PR_SET_SECCOMP, 2, &program, 0L, 0L) == 0, "install filter before fork");
     }
     // 新しいmain/interpreter配置も既存forkで複製し、guest TLSや再配置済みDSOを壊さない。
+    require(prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L) == 0, "disable dumps before fork");
+    require(prctl(PR_SET_DUMPABLE, 2L, 0L, 0L, 0L) == -1 && errno == EINVAL,
+            "reject invalid dumpable value");
     pid_t child = fork();
     require(child >= 0, "fork dynamic process");
     int type = 0;
@@ -550,6 +565,9 @@ int main(int argc, char **argv)
     if (!child) {
         if (!native)
             require(prctl(PR_GET_SECCOMP, 0L, 0L, 0L, 0L) == 2, "child retained filter");
+        require(prctl(PR_GET_DUMPABLE, 0L, 0L, 0L, 0L) == 0, "child inherited dumpable");
+        require(prctl(PR_SET_DUMPABLE, 1L, 0L, 0L, 0L) == 0
+                && prctl(PR_GET_DUMPABLE, 0L, 0L, 0L, 0L) == 1, "enable child dumps");
         check_memfd_length(inherited_memfd);
         uint32_t *new_mapping = map_memfd(inherited_memfd, MAP_SHARED);
         require(close(inherited_memfd) == 0, "child memfd close");
@@ -729,6 +747,7 @@ int main(int argc, char **argv)
     int status;
     require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
             "reap dynamic child");
+    require(prctl(PR_GET_DUMPABLE, 0L, 0L, 0L, 0L) == 0, "parent dumpable unchanged");
     require(main_tls == 7, "parent TLS remained private");
     require(capcomp_library_probe(29) == 19, "parent library TLS remained private");
     require(previous[0] == 31 && last[0] == 42 && mprotect(last, 4096, PROT_NONE) == 0

@@ -3,8 +3,26 @@
 #include "../task.h"
 #include "wait_queue.h"
 #include <l4/sys/semaphore>
+#include <atomic>
+#include <mutex>
 
 namespace Capcomp {
+// 待機先の番地は REQUEUE で変わる。待機者と一緒に移動できる通知先を持つ。
+class Futex_wait {
+    std::mutex mutex;
+    pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+    bool awakened = false;
+public:
+    Futex_wait() = default;
+    Futex_wait(Futex_wait const &) = delete;
+    ~Futex_wait() { pthread_cond_destroy(&changed); }
+    int wait(Thread_state &thread, timespec const *deadline);
+    // 通常の起床と起床済み判定は対象の bucket を保持して行う。
+    bool woken() const { return awakened; }
+    void wake();
+    void interrupt();
+};
+
 struct Shared_futex {
     static constexpr size_t Max_waiters = 32;
     struct Waiter {
@@ -33,9 +51,12 @@ struct Shared_futex {
 };
 
 // Processロック保持中に、signal・停止・終了で中断すべきnative待機を通知する。
-void notify_shared_futex_interrupts();
+void notify_futex_interrupts();
 long wait_semaphore(Thread_state &thread, L4::Cap<L4::Semaphore> semaphore, l4_timeout_t timeout);
 long wait_native_notification(Thread_state &thread, L4::Cap<L4::Semaphore> semaphore);
+long wait_local_event(Thread_state &thread, uint32_t *sequence, uint32_t expected,
+                      std::atomic<bool> const &published);
+void wake_local_event(uint32_t *sequence);
 long wait_shared_event(Thread_state &thread, Shared_futex &futex, uint32_t *sequence, uint32_t expected,
                        timespec const *deadline = nullptr);
 void wake_shared_event(Process_family const *family, Shared_futex &futex);

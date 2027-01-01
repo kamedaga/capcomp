@@ -23,7 +23,8 @@ strip --strip-unneeded build/linux-comp.so
 python3 tools/imports.py build/linux-comp.so "$@" >build/exports.inc.tmp
 cmp -s build/exports.inc{.tmp,} || mv build/exports.inc{.tmp,}
 rm -f build/exports.inc.tmp
+make -C memory "${args[@]}"
 make -C scheduler "${args[@]}"
 make -C runtime "${args[@]}"
 python3 tools/check-x87.py "$out/ext-pkg$root/runtime/OBJ-amd64_gen-std-l4f/capcomp-runtime" build/linux-comp.so "$@"
-cp "$out/bin/amd64_gen/l4f/"{capcomp-runtime,scheduler-proxy} build/
+cp "$out/bin/amd64_gen/l4f/"{capcomp-runtime,scheduler-proxy,capcomp-memory} build/

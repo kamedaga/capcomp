@@ -9,6 +9,10 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <sys/wait.h>
@@ -437,6 +441,59 @@ static void *race_mapping(void *arg)
     return 0;
 }
 
+// Files → Process を取得する ioctl と、Process を保持してゲスト番地を
+// 参照する clock_nanosleep を、別のページの保護変更と並行して実行する。
+enum { Mapping_readers = 8, Mapping_rounds = 1024 };
+struct mapping_access {
+    pthread_barrier_t start;
+    int fd;
+};
+
+static void *query_descriptor(void *arg)
+{
+    struct mapping_access *race = arg;
+    pthread_barrier_wait(&race->start);
+    for (int i = 0; i < Mapping_rounds; ++i)
+        require(syscall(SYS_ioctl, race->fd, 0x5401, NULL) == -1 && errno == ENOTTY,
+                "eventfd terminal query");
+    return NULL;
+}
+
+static void *read_deadline(void *arg)
+{
+    struct mapping_access *race = arg;
+    const struct timespec expired = {0};
+    pthread_barrier_wait(&race->start);
+    for (int i = 0; i < Mapping_rounds; ++i)
+        require(!clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &expired, NULL),
+                "process deadline read");
+    return NULL;
+}
+
+static void check_mapping_readers(void)
+{
+    pthread_t workers[Mapping_readers + 1];
+    pthread_attr_t attr;
+    struct mapping_access race = {.fd = eventfd(0, 0)};
+    void *area = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(area != MAP_FAILED && race.fd >= 0, "mapping reader resources");
+    require(!pthread_barrier_init(&race.start, NULL, Mapping_readers + 2), "mapping reader barrier");
+    require(!pthread_attr_init(&attr) && !pthread_attr_setstacksize(&attr, 8192), "reader stack");
+    for (int i = 0; i <= Mapping_readers; ++i)
+        require(!pthread_create(&workers[i], &attr, i ? read_deadline : query_descriptor, &race),
+                "mapping reader thread");
+    pthread_barrier_wait(&race.start);
+    for (int i = 0; i < Mapping_rounds; ++i)
+        require(!mprotect(area, 4096, (i & 1) ? PROT_READ | PROT_WRITE : PROT_READ),
+                "mapping writer progress");
+    for (int i = 0; i <= Mapping_readers; ++i)
+        require(!pthread_join(workers[i], NULL), "mapping reader progress");
+    require(!pthread_attr_destroy(&attr) && !pthread_barrier_destroy(&race.start),
+            "finish mapping readers");
+    require(!munmap(area, 4096) && !close(race.fd), "release mapping reader resources");
+    puts("PASS: Concurrent ioctl, clock_nanosleep and mprotect made progress.");
+}
+
 static void check_mapping_race(pthread_attr_t *attr)
 {
     pthread_t other;
@@ -450,16 +507,351 @@ static void check_mapping_race(pthread_attr_t *attr)
     puts("PASS: Concurrent noreplace and mprotect against fixed replacement.");
 }
 
+// 同一の実体を異なる権限で分割し、複数回のRM要求にまたがる復元を確認する。
+static void check_split_fork(void)
+{
+    enum { Page = 4096, Pages = 17, Bytes = Page * Pages };
+    unsigned char *data = mmap(NULL, Bytes, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(data != MAP_FAILED, "map split region");
+    for (int i = 0; i < Pages; ++i) {
+        data[i * Page] = i + 1;
+        if (i % 2)
+            require(!mprotect(data + i * Page, Page, PROT_READ), "split region");
+    }
+    pid_t child = syscall(SYS_fork);
+    require(child >= 0, "fork split region");
+    if (!child) {
+        for (int i = 0; i < Pages; ++i) {
+            if (data[i * Page] != i + 1)
+                _exit(1);
+            if (!(i % 2))
+                data[i * Page] = 0;
+        }
+        if (mprotect(data, Bytes, PROT_READ | PROT_WRITE))
+            _exit(2);
+        for (int i = 1; i < Pages; i += 2)
+            data[i * Page] = 0;
+        _exit(0);
+    }
+    int status;
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status)
+            && WEXITSTATUS(status) == 0, "restore split region");
+    for (int i = 0; i < Pages; ++i)
+        require(data[i * Page] == i + 1, "private split region");
+    require(!munmap(data, Bytes), "unmap split region");
+    puts("PASS: Split mapping offsets and private writes across fork.");
+}
+
+static pthread_barrier_t clone_barrier;
+
+static int check_child_tid(void *arg)
+{
+    return *(int *)arg != syscall(SYS_gettid);
+}
+
+// muslのpthread_create内部の直列化を避け、二つの親から直接cloneする。
+static void *clone_parent(void *arg)
+{
+    _Alignas(16) unsigned char stack[8192];
+    for (int i = 0; i < 8; ++i) {
+        int parent_tid = -1, child_tid = -1, status;
+        pthread_barrier_wait(&clone_barrier);
+        int pid = clone(check_child_tid, stack + sizeof(stack),
+                        CLONE_VM | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | SIGCHLD,
+                        &child_tid, &parent_tid, NULL, &child_tid);
+        require(pid > 0 && parent_tid == pid, "publish parent TID");
+        require(waitpid(pid, &status, 0) == pid && WIFEXITED(status)
+                && WEXITSTATUS(status) == 0 && child_tid == pid, "publish child TID");
+    }
+    return arg;
+}
+
+static void check_parallel_clone(pthread_attr_t *attr)
+{
+    pthread_t other;
+    require(!pthread_barrier_init(&clone_barrier, NULL, 2), "clone barrier");
+    require(!pthread_create(&other, attr, clone_parent, NULL), "start competing clone");
+    clone_parent(NULL);
+    require(!pthread_join(other, NULL) && !pthread_barrier_destroy(&clone_barrier), "join clone");
+    puts("PASS: Concurrent clone publishes parent and child TIDs.");
+}
+
+// Two waiters race for a single notification, then the same watch is rearmed.
+// The registered fd is replaced while a duplicate keeps the original file alive.
+struct epoll_race {
+    int epoll;
+    pthread_barrier_t start;
+    int seen[2];
+};
+
+static void *wait_one_shot(void *arg)
+{
+    struct epoll_race *race = arg;
+    for (unsigned round = 1; round <= 32; ++round) {
+        struct epoll_event event;
+        pthread_barrier_wait(&race->start);
+        int n = epoll_wait(race->epoll, &event, 1, 0);
+        require(n == 0 || (n == 1 && event.data.u64 == round && (event.events & EPOLLIN)),
+                "one-shot event identity");
+        if (n) __atomic_add_fetch(&race->seen[round % 2], 1, __ATOMIC_RELAXED);
+        pthread_barrier_wait(&race->start);
+    }
+    return NULL;
+}
+
+static void check_epoll_race(pthread_attr_t *attr)
+{
+    struct epoll_race race = {.epoll = epoll_create1(0)};
+    int fd = eventfd(1, EFD_NONBLOCK);
+    int alias = dup(fd);
+    int empty = eventfd(0, EFD_NONBLOCK);
+    require(race.epoll >= 0 && fd >= 0 && alias >= 0 && empty >= 0, "epoll descriptors");
+    require(!pthread_barrier_init(&race.start, NULL, 3), "epoll barrier");
+    pthread_t waiters[2];
+    for (int i = 0; i < 2; ++i)
+        require(!pthread_create(&waiters[i], attr, wait_one_shot, &race), "epoll waiter");
+    for (unsigned round = 1; round <= 32; ++round) {
+        race.seen[round % 2] = 0;
+        struct epoll_event event = {.events = EPOLLIN | EPOLLONESHOT, .data.u64 = round};
+        require(epoll_ctl(race.epoll, round == 1 ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, fd, &event) == 0,
+                "epoll rearm");
+        pthread_barrier_wait(&race.start);
+        require(dup2(empty, fd) == fd && dup2(alias, fd) == fd, "epoll concurrent fd reuse");
+        pthread_barrier_wait(&race.start);
+        require(race.seen[round % 2] == 1, "one delivery per rearm");
+    }
+    for (int i = 0; i < 2; ++i)
+        require(!pthread_join(waiters[i], NULL), "epoll join");
+    pthread_barrier_destroy(&race.start);
+    close(alias);
+    close(fd);
+    close(empty);
+    close(race.epoll);
+    puts("PASS: Concurrent epoll one-shot delivery and descriptor reuse.");
+}
+
+enum { Private_wait_bits = 128 + 9, Private_wake_bits = 128 + 10, Private_move = 128 + 4 };
+
+struct futex_race {
+    int words[65];
+    pthread_barrier_t start;
+};
+
+struct futex_arg {
+    struct futex_race *race;
+    unsigned bit;
+};
+
+static void *wait_requeued(void *arg)
+{
+    struct futex_arg *a = arg;
+    struct timespec limit;
+    clock_gettime(CLOCK_MONOTONIC, &limit);
+    limit.tv_sec += 3;
+    pthread_barrier_wait(&a->race->start);
+    long rc = syscall(SYS_futex, a->race->words, Private_wait_bits, 0, &limit, NULL, a->bit);
+    require(rc == 0, "requeued futex wake");
+    return NULL;
+}
+
+static void *wait_timeout(void *arg)
+{
+    struct timespec timeout = {.tv_nsec = 50000000};
+    require(syscall(SYS_futex, arg, 128, 0, &timeout, NULL, 0) == -1 && errno == ETIMEDOUT,
+            "requeued waiter timed out");
+    return NULL;
+}
+
+static void *wait_interrupted(void *word)
+{
+    struct timespec timeout = {.tv_sec = 5};
+    long result = syscall(SYS_futex, word, 128, 0, &timeout, NULL, 0);
+    require(result == -1 && errno == EINTR && signal_received, "requeued futex signal");
+    return NULL;
+}
+
+static void check_futex_interrupt(pthread_attr_t *attr)
+{
+    int words[2] = {0};
+    pthread_t waiter;
+    signal_received = 0;
+    require(!pthread_create(&waiter, attr, wait_interrupted, words), "interruptible futex waiter");
+    // 登録が実際に完了したことを REQUEUE で確認してから fork する。
+    for (;;) {
+        long moved = syscall(SYS_futex, words, Private_move, 0, 1, words + 1, 0);
+        require(moved == 0 || moved == 1, "move interruptible waiter");
+        if (moved) break;
+        sched_yield();
+    }
+    pid_t child = fork();
+    require(child >= 0, "fork during private wait");
+    if (!child)
+        _exit(syscall(SYS_futex, words + 1, 129, 1, NULL, NULL, 0) != 0);
+    int status;
+    require(waitpid(child, &status, 0) == child && status == 0, "private wait not inherited");
+    require(!pthread_kill(waiter, SIGUSR1) && !pthread_join(waiter, NULL), "interrupt after fork");
+    require(syscall(SYS_futex, words + 1, 129, 1, NULL, NULL, 0) == 0, "interrupt removed waiter");
+    puts("PASS: Signal and fork during requeued private futex wait.");
+}
+
+struct event_transfer {
+    int fd;
+    int writer;
+    pthread_barrier_t start;
+};
+
+static void *wait_event_transfer(void *arg)
+{
+    struct event_transfer *event = arg;
+    pthread_barrier_wait(&event->start);
+    eventfd_t value;
+    if (event->writer)
+        require(!eventfd_write(event->fd, 1), "eventfd unblocked writer");
+    else
+        require(!eventfd_read(event->fd, &value) && value == 7, "eventfd unblocked reader");
+    return NULL;
+}
+
+static void check_event_transfer(pthread_attr_t *attr)
+{
+    for (int writer = 0; writer <= 1; ++writer) {
+        struct event_transfer event = {.fd = eventfd(0, 0), .writer = writer};
+        require(event.fd >= 0 && !pthread_barrier_init(&event.start, NULL, 2), "blocking eventfd");
+        if (writer)
+            require(!eventfd_write(event.fd, UINT64_MAX - 1), "saturate eventfd");
+        pthread_t waiter;
+        require(!pthread_create(&waiter, attr, wait_event_transfer, &event), "eventfd waiter");
+        pthread_barrier_wait(&event.start);
+        pid_t child = syscall(SYS_fork);
+        require(child >= 0, "fork during eventfd wait");
+        eventfd_t value;
+        if (!child) {
+            if (writer)
+                _exit(eventfd_read(event.fd, &value) || value != UINT64_MAX - 1);
+            _exit(eventfd_write(event.fd, 7) != 0);
+        }
+        int status;
+        require(waitpid(child, &status, 0) == child && status == 0, "child eventfd transfer");
+        require(!pthread_join(waiter, NULL), "eventfd resume after fork");
+        if (writer)
+            require(!eventfd_read(event.fd, &value) && value == 1, "writer resumed once");
+        require(!pthread_barrier_destroy(&event.start) && !close(event.fd), "release eventfd");
+    }
+    puts("PASS: Blocking eventfd reader and saturated writer across fork.");
+}
+
+static void check_requeue(pthread_attr_t *attr)
+{
+    struct futex_race race = {0};
+    require(!pthread_barrier_init(&race.start, NULL, 3), "futex barrier");
+    for (int round = 0; round < 8; ++round) {
+        // 隣接する番地と、同じバケットに入り得る離れた番地の両方を使う。
+        int *to = race.words + (round % 2 ? 1 : 64);
+        pthread_t threads[2];
+        struct futex_arg args[2] = {{&race, 1}, {&race, 2}};
+        for (int i = 0; i < 2; ++i)
+            require(!pthread_create(&threads[i], attr, wait_requeued, &args[i]), "futex waiter");
+        pthread_barrier_wait(&race.start);
+        require(syscall(SYS_futex, race.words, Private_move, 0, 2, to, 1) == -1 && errno == EAGAIN,
+                "futex compare");
+        for (int moved = 0; moved < 2;) {
+            long rc = syscall(SYS_futex, race.words, Private_move, 0, 2, to, 0);
+            require(rc >= 0 && rc <= 2 - moved, "futex requeue");
+            moved += rc;
+            if (!rc) sched_yield();
+        }
+        require(syscall(SYS_futex, race.words, Private_wake_bits, 2, NULL, NULL, 3) == 0, "old queue empty");
+        for (int i = 0; i < 2; ++i) {
+            require(syscall(SYS_futex, to, Private_wake_bits, 2, NULL, NULL, args[i].bit) == 1,
+                    "bitset selects one waiter");
+            require(!pthread_join(threads[i], NULL), "requeue join");
+        }
+    }
+    pthread_barrier_destroy(&race.start);
+    pthread_t timed;
+    require(!pthread_create(&timed, attr, wait_timeout, race.words), "timed futex waiter");
+    int source = 0;
+    int moved = 0;
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    do {
+        long n = syscall(SYS_futex, race.words + source, Private_move, 0, 1, race.words + !source, 0);
+        require(n == 0 || n == 1, "requeue around timeout");
+        if (n) {
+            source = !source;
+            moved = 1;
+        } else if (moved)
+            break;
+        sched_yield();
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        require(now.tv_sec - start.tv_sec < 3, "timed waiter progress");
+    } while (1);
+    require(!pthread_join(timed, NULL), "timeout join");
+    for (int i = 0; i < 2; ++i)
+        require(syscall(SYS_futex, race.words + i, Private_wake_bits, 1, NULL, NULL, 1) == 0,
+                "timed waiter unlinked");
+    puts("PASS: Private futex compare, requeue and bitset wake.");
+}
+
+struct poll_race {
+    int timer;
+    int event;
+    pthread_barrier_t start;
+};
+
+static void *arm_poll(void *arg)
+{
+    struct poll_race *race = arg;
+    pthread_barrier_wait(&race->start);
+    struct itimerspec timer = {.it_value = {.tv_nsec = 1000000}};
+    require(!timerfd_settime(race->timer, 0, &timer, NULL), "arm polled timer");
+    pthread_barrier_wait(&race->start);
+    uint64_t one = 1;
+    require(write(race->event, &one, sizeof(one)) == sizeof(one), "notify polled aliases");
+    return NULL;
+}
+
+static void check_poll_wait(pthread_attr_t *attr)
+{
+    struct poll_race race = {.timer = timerfd_create(CLOCK_MONOTONIC, 0), .event = eventfd(0, 0)};
+    int alias = dup(race.event);
+    require(race.timer >= 0 && race.event >= 0 && alias >= 0, "poll descriptors");
+    require(!pthread_barrier_init(&race.start, NULL, 2), "poll barrier");
+    pthread_t worker;
+    require(!pthread_create(&worker, attr, arm_poll, &race), "poll notifier");
+    struct pollfd fds[] = {{race.event, POLLIN, 0}, {alias, POLLIN, 0}, {race.timer, POLLIN, 0}};
+    pthread_barrier_wait(&race.start);
+    require(poll(fds, 3, 2000) == 1 && fds[2].revents == POLLIN, "poll deadline changed");
+    uint64_t ticks;
+    require(read(race.timer, &ticks, sizeof(ticks)) == sizeof(ticks), "read polled timer");
+    pthread_barrier_wait(&race.start);
+    require(poll(fds, 3, 2000) == 2 && fds[0].revents == POLLIN && fds[1].revents == POLLIN,
+            "poll aliases woke together");
+    require(!pthread_join(worker, NULL), "poll join");
+    pthread_barrier_destroy(&race.start);
+    close(alias);
+    close(race.event);
+    close(race.timer);
+    puts("PASS: Poll timer rearm and alias notification.");
+}
+
 int main(void)
 {
     process = getpid();
     uintptr_t *gs_page = check_segments();
     check_fx();
+    check_split_fork();
     pthread_attr_t attributes;
     // 大きい既定stackで資源枠を増やさず、小さい枠でも別TLSと同期を検査する。
     require(pthread_attr_init(&attributes) == 0 && pthread_attr_setstacksize(&attributes, 65536) == 0,
             "thread attributes");
     check_mapping_race(&attributes);
+    check_mapping_readers();
+    check_epoll_race(&attributes);
+    check_requeue(&attributes);
+    check_poll_wait(&attributes);
+    check_parallel_clone(&attributes);
     pthread_t threads[Threads];
     for (unsigned i = 0; i < Threads; ++i)
         require(pthread_create(&threads[i], &attributes, worker, (void *)(uintptr_t)i) == 0, "create");
@@ -508,6 +900,8 @@ int main(void)
     require(pthread_kill(threads[0], SIGUSR1) == 0 && pthread_join(threads[0], 0) == 0,
             "interrupt and join computation");
     check_streams(&attributes);
+    check_futex_interrupt(&attributes);
+    check_event_transfer(&attributes);
     check_socket_wait(&attributes);
     check_waiters(&attributes);
     check_pending_signals();

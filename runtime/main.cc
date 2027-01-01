@@ -3,6 +3,9 @@
 #include <l4/re/rm>
 #include <l4/re/mem_alloc>
 #include <l4/re/util/cap_alloc>
+#include <l4/rtc/rtc>
+#include <l4/util/rdtsc.h>
+#include <ctime>
 #include <elf.h>
 #include <cstdio>
 #include <cstdlib>
@@ -286,6 +289,17 @@ int main(int argc, char **argv)
     Module modules[sizeof(Module_caps) / sizeof(*Module_caps)]{};
     size_t count = 0, tls_used = 0;
     auto env = Env::env();
+    // Set the task-local libc clock. libpthread uses the same offset when
+    // translating absolute realtime deadlines to the kernel clock.
+    auto rtc = env->get_cap<L4rtc::Rtc>("rtc");
+    if (rtc.is_valid()) {
+        L4rtc::Rtc::Time offset;
+        if (rtc->get_timer_offset(&offset) != 0) fail("RTC unavailable");
+        l4_calibrate_tsc(l4re_kip());
+        auto ns = L4rtc::Rtc::get_timer() + offset;
+        timespec now{time_t(ns / 1000000000), long(ns % 1000000000)};
+        if (clock_settime(CLOCK_REALTIME, &now)) fail("cannot set realtime clock");
+    }
     preserve_x87 = true;
     for (auto name : Module_caps) {
         auto ds = env->get_cap<L4Re::Dataspace>(name);

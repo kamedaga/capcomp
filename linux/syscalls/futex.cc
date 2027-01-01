@@ -3,6 +3,8 @@
 #include "control.h"
 #include <l4/re/env>
 #include <algorithm>
+#include <atomic>
+#include <list>
 #include <cerrno>
 #include <climits>
 #include <cstring>
@@ -54,10 +56,10 @@ constexpr int64_t Nanoseconds_per_second = 1000000000;
 
 struct Waiter {
     Address_space *space;
-    uintptr_t address;
+    std::atomic<uintptr_t> address;
     uint32_t bits;
-    bool awakened = false;
-    Wait_queue ready{};
+    Thread_state &thread;
+    Futex_wait ready{};
 };
 struct Linux_time {
     int64_t seconds;
@@ -309,23 +311,46 @@ long wait_shared(Thread_state &thread, uintptr_t address, Shared_futex &futex, s
     return result;
 }
 
-// 値の照合・登録・起床は、呼出側のProcessロックで一つの操作として扱う。
-std::vector<Waiter *> waiters;
+// PRIVATE futex はアドレス空間と仮想番地を鍵にする。同じ bucket の中でも
+// 番地と bitset の両方を照合する。REQUEUE は番号の小さい bucket から取得する。
+struct alignas(64) Bucket {
+    std::mutex mutex;
+    std::list<Waiter *> waiters;
+};
+
+auto &wait_buckets()
+{
+    static Bucket buckets[64];
+    return buckets;
+}
+
+Bucket &bucket_for(Address_space *space, uintptr_t address)
+{
+    auto &buckets = wait_buckets();
+    auto key = (address >> 2) ^ (address >> 12) ^ (reinterpret_cast<uintptr_t>(space) >> 4);
+    return buckets[key % std::size(buckets)];
+}
+
+int wake_locked(Bucket &bucket, Address_space *space, uintptr_t address, int count, uint32_t bits)
+{
+    int woken = 0;
+    for (auto waiter : bucket.waiters) {
+        if (woken == count)
+            break;
+        if (waiter->ready.woken() || waiter->space != space || waiter->address != address
+            || !(waiter->bits & bits))
+            continue;
+        waiter->ready.wake();
+        ++woken;
+    }
+    return woken;
+}
 
 int wake(Address_space *space, uintptr_t address, int count, uint32_t bits)
 {
-    int woken = 0;
-    for (auto waiter : waiters) {
-        if (woken == count)
-            break;
-        if (!waiter->awakened && waiter->space == space && waiter->address == address
-            && (waiter->bits & bits)) {
-            waiter->awakened = true;
-            waiter->ready.notify();
-            ++woken;
-        }
-    }
-    return woken;
+    auto &bucket = bucket_for(space, address);
+    std::lock_guard lock(bucket.mutex);
+    return wake_locked(bucket, space, address, count, bits);
 }
 
 long requeue(Address_space &space, Registers const &r, bool compare)
@@ -333,24 +358,33 @@ long requeue(Address_space &space, Registers const &r, bool compare)
     uintptr_t destination = r.r8;
     int wake_count = int32_t(r.rdx);
     int move_count = int32_t(r.r10);
-    if ((destination & 3) || !space.readable(destination, 4))
-        return destination & 3 ? -EINVAL : -EFAULT;
     if (destination == r.rdi || wake_count < 0 || move_count < 0)
         return -EINVAL;
-    if (compare && __atomic_load_n(reinterpret_cast<uint32_t const *>(r.rdi), __ATOMIC_SEQ_CST)
-                   != uint32_t(r.r9))
-        return -EAGAIN;
 
-    int woken = wake(&space, r.rdi, wake_count, UINT32_MAX);
+    auto &src = bucket_for(&space, r.rdi);
+    auto &dst = bucket_for(&space, destination);
+    std::unique_lock first(std::min(&src, &dst)->mutex);
+    std::unique_lock<std::mutex> second;
+    if (&src != &dst)
+        second = std::unique_lock(std::max(&src, &dst)->mutex);
+    if (compare) {
+        Guest_access access(space);
+        auto word = static_cast<uint32_t const *>(access.input(r.rdi, sizeof(uint32_t)));
+        if (!word) return -EFAULT;
+        if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != uint32_t(r.r9))
+            return -EAGAIN;
+    }
+    int woken = wake_locked(src, &space, r.rdi, wake_count, UINT32_MAX);
     int moved = 0;
-    // muslのcondvarは起床済みwaiterが次のwaiterをmutexへ移す。WAKEだけでは連鎖が止まる。
-    for (auto waiter : waiters) {
-        if (moved == move_count)
-            break;
-        if (!waiter->awakened && waiter->space == &space && waiter->address == r.rdi) {
-            waiter->address = destination;
-            ++moved;
-        }
+    for (auto it = src.waiters.begin(); it != src.waiters.end() && moved < move_count;) {
+        auto current = it++;
+        auto waiter = *current;
+        if (waiter->ready.woken() || waiter->space != &space || waiter->address != r.rdi)
+            continue;
+        if (&src != &dst)
+            dst.waiters.splice(dst.waiters.end(), src.waiters, current);
+        waiter->address = destination;
+        ++moved;
     }
     return woken + moved;
 }
@@ -358,10 +392,9 @@ long requeue(Address_space &space, Registers const &r, bool compare)
 long prepare_deadline(Address_space const &space, uintptr_t timeout, unsigned operation,
                       bool realtime, timespec &deadline)
 {
-    if (!space.readable(timeout, sizeof(Linux_time)))
-        return -EFAULT;
     Linux_time time;
-    std::memcpy(&time, reinterpret_cast<void const *>(timeout), sizeof(time));
+    if (!Guest_access(space).load(timeout, time))
+        return -EFAULT;
     if (time.seconds < 0 || time.nanoseconds < 0 || time.nanoseconds >= Nanoseconds_per_second)
         return -EINVAL;
 
@@ -395,30 +428,60 @@ long prepare_deadline(Address_space const &space, uintptr_t timeout, unsigned op
     return 0;
 }
 
+long sleep_registered(Waiter &waiter, timespec const *deadline)
+{
+    int error = waiter.ready.wait(waiter.thread, deadline);
+    // タイムアウトや signal と REQUEUE が競合したときは、移動先で登録を解除する。
+    // WAKE が既に成功件数に含めた場合は、待機側にも成功を返す。
+    for (;;) {
+        auto &bucket = bucket_for(waiter.space, waiter.address);
+        std::lock_guard lock(bucket.mutex);
+        if (&bucket_for(waiter.space, waiter.address) != &bucket) continue;
+        bucket.waiters.erase(std::find(bucket.waiters.begin(), bucket.waiters.end(), &waiter));
+        return waiter.ready.woken() ? 0 : -error;
+    }
+}
+
 long wait(Thread_state &thread, uintptr_t address, uint32_t expected, uint32_t bits,
           bool timed, timespec const &deadline)
 {
     auto &space = *thread.process->address_space;
-    // 値の照合と待機登録を同じmutex内で行い、WAKEとの間の取りこぼしを防ぐ。
-    if (__atomic_load_n(reinterpret_cast<uint32_t const *>(address), __ATOMIC_SEQ_CST) != expected)
-        return -EAGAIN;
-    Waiter waiter{&space, address, bits};
-    waiters.push_back(&waiter);
-    long result = 0;
-    while (!waiter.awakened) {
-        if (thread.process->group_exiting || signal_ready(thread)) {
-            result = -EINTR;
-            break;
-        }
-        int error = waiter.ready.wait(thread, timed ? &deadline : nullptr);
-        if (error == ETIMEDOUT && !waiter.awakened) {
-            result = -ETIMEDOUT;
-            break;
-        }
+    Waiter waiter{&space, address, bits, thread};
+    {
+        auto &bucket = bucket_for(&space, address);
+        std::lock_guard lock(bucket.mutex);
+        Guest_access access(space);
+        auto word = static_cast<uint32_t const *>(access.input(address, sizeof(uint32_t)));
+        if (!word) return -EFAULT;
+        if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != expected)
+            return -EAGAIN;
+        bucket.waiters.push_back(&waiter);
     }
-    waiters.erase(std::remove(waiters.begin(), waiters.end(), &waiter), waiters.end());
-    return result;
+
+    return sleep_registered(waiter, timed ? &deadline : nullptr);
 }
+}
+
+// Task 内のイベントの鍵は native 番地。ゲストのアドレス空間に属さず、
+// FD が再利用されても、保持した open と同じ実体だけが通知を受ける。
+long wait_local_event(Thread_state &thread, uint32_t *sequence, uint32_t expected,
+                      std::atomic<bool> const &published)
+{
+    uintptr_t address = reinterpret_cast<uintptr_t>(sequence);
+    Waiter waiter{nullptr, address, UINT32_MAX, thread};
+    {
+        auto &bucket = bucket_for(nullptr, address);
+        std::lock_guard lock(bucket.mutex);
+        if (published.load() || __atomic_load_n(sequence, __ATOMIC_SEQ_CST) != expected)
+            return -EAGAIN;
+        bucket.waiters.push_back(&waiter);
+    }
+    return sleep_registered(waiter, nullptr);
+}
+
+void wake_local_event(uint32_t *sequence)
+{
+    wake(nullptr, reinterpret_cast<uintptr_t>(sequence), INT_MAX, UINT32_MAX);
 }
 
 static long wait_notification(Thread_state &thread, L4::Cap<L4::Semaphore> semaphore, l4_timeout_t timeout)
@@ -467,8 +530,17 @@ void wake_shared_event(Process_family const *family, Shared_futex &futex)
         futex.local.notify();
 }
 
-void notify_shared_futex_interrupts()
+void notify_futex_interrupts()
 {
+    // 制御要求時だけ全待機先を調べる。WAKE と REQUEUE は Process を取得しない。
+    for (auto &bucket : wait_buckets()) {
+        std::lock_guard lock(bucket.mutex);
+        for (auto waiter : bucket.waiters) {
+            auto &thread = waiter->thread;
+            if (thread.process->group_exiting || thread.process->stopped || signal_ready(thread))
+                waiter->ready.interrupt();
+        }
+    }
     for (auto wait : local_shared_waits) {
         auto &thread = wait->thread;
         if (!wait->interrupted && (thread.process->group_exiting || thread.process->stopped || signal_ready(thread))) {
@@ -550,12 +622,16 @@ static long pi_mutex(Thread_state &thread, Registers const &r, unsigned op)
 long futex_call(Thread_state &thread, Registers const &r)
 {
     auto &space = *thread.process->address_space;
-    if ((r.rdi & 3) || !space.readable(r.rdi, 4))
-        return r.rdi & 3 ? -EINVAL : -EFAULT;
+    if (!(r.rsi & Private)) lock_both_domains();
+    if (r.rdi & 3) return -EINVAL;
+    unsigned operation = r.rsi & Operation_mask;
+    // PRIVATE WAIT は対象バケット内で番地を検査してから値を照合する。
+    bool local_wait = (r.rsi & Private) && (operation == Wait || operation == Wait_bitset);
+    if (!local_wait && !Guest_access(space).input(r.rdi, 4))
+        return -EFAULT;
     if (r.rsi & ~(Operation_mask | Private | Clock_realtime))
         return -ENOSYS;
 
-    unsigned operation = r.rsi & Operation_mask;
     bool bitset = operation == Wait_bitset || operation == Wake_bitset;
     uint32_t bits = bitset ? uint32_t(r.r9) : UINT32_MAX;
     if (!bits)
@@ -571,6 +647,7 @@ long futex_call(Thread_state &thread, Registers const &r)
     case Lock_pi2:
     case Unlock_pi:
     case Trylock_pi:
+        enter_state(State_domain::Process);
         return key ? -ENOSYS : pi_mutex(thread, r, operation);
     case Wake:
     case Wake_bitset:
@@ -581,7 +658,7 @@ long futex_call(Thread_state &thread, Registers const &r)
         return wake(&space, r.rdi, int32_t(r.rdx), bits);
     case Requeue:
     case Compare_requeue: {
-        if ((r.r8 & 3) || !space.readable(r.r8, 4))
+        if ((r.r8 & 3) || !Guest_access(space).input(r.r8, 4))
             return r.r8 & 3 ? -EINVAL : -EFAULT;
         auto destination = r.rsi & Private ? Shared_key{} : shared_key(space, r.r8);
         if (key || destination)

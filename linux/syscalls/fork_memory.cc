@@ -1,4 +1,7 @@
 #include "fork_snapshot.h"
+#include "../../include/rm_batch.h"
+#include <l4/sys/meta>
+#include "../extension.h"
 #include "futex.h"
 #include "memfd.h"
 #include <l4/re/env>
@@ -70,7 +73,21 @@ long export_shared_backing(Memory_backing &backing, Native_task &child, Backing_
     backing.externally_shared = true;
     bool read_only = backing.memfd ? memfd_export_read_only(backing, inherit_mapping) : backing.read_only;
     l4_cap_idx_t data_slot = L4_INVALID_CAP, futex_slot = L4_INVALID_CAP;
-    if (backing.size || backing.memfd) {
+    auto view = backing.mapped_file;
+    auto protocol = view ? view->shared_protocol() : 0;
+    if (protocol) {
+        // Transfer a new reference to the mapping, even if the FD was closed
+        // before fork. The child acquires its dataspace directly from the FS.
+        auto cap = L4Re::Util::make_unique_cap<void>();
+        if (!cap.is_valid()) return -ENOMEM;
+        long result = view->clone_view(cap.get().cap());
+        if (result < 0) return result;
+        data_slot = child.next_cap;
+        child.next_cap += L4_CAP_OFFSET;
+        result = l4_error(child.task->map(L4Re::Env::env()->task(), cap.get().fpage(L4_CAP_FPAGE_RS),
+                          L4::Cap<void>(data_slot).snd_base(L4_MAP_ITEM_GRANT)));
+        if (result < 0) return result;
+    } else if (backing.size || backing.memfd) {
         long result = child.add_cap(backing.dataspace(), read_only ? L4_CAP_FPAGE_R : L4_CAP_FPAGE_RWS, &data_slot);
         if (result < 0)
             return result;
@@ -95,6 +112,8 @@ long export_shared_backing(Memory_backing &backing, Native_task &child, Backing_
     }
     record = {data_slot, backing.size, backing.pool_offset, backing.file, read_only,
               backing.memfd, futex_slot, slots};
+    record.mapping_protocol = protocol;
+    record.code_inode = backing.code_inode;
     if (backing.change_notification.is_valid())
         return child.add_cap(backing.change_notification.get(), L4_CAP_FPAGE_RS, &record.notification);
     return 0;
@@ -121,13 +140,10 @@ long copy_mappings(Address_space &space, Native_task &child,
         // vforkは親とアドレス空間を共有するのでDONTFORKの区間も必要。
         if (span.dont_fork && !snapshot.vfork)
             continue;
-        // copy_inで親の書込み権が失われる前に、次のfaultをRMで処理可能にする。
-        // 既存のページはそのまま残す。途中でforkに失敗してもRMの登録は有効。
         if (span.backing->direct_page) {
-            long result = attach_mapping(space, span, true);
+            long result = register_direct_page(space, span);
             if (result < 0)
                 return result;
-            span.backing->direct_page = false;
         }
         if (snapshot.mapping_count == snapshot.capacity)
             return -L4_ENOMEM;
@@ -137,7 +153,15 @@ long copy_mappings(Address_space &space, Native_task &child,
         if (found == copied_index.end()) {
             // 分割区間ごとにコピーするとoffsetと実体の共有関係が失われる。実体ごとに一度だけ複製する。
             auto &backing = *span.backing;
-            if (snapshot.vfork || backing.shared_futex || backing.read_only || backing.memfd) {
+            if (backing.local) {
+                index = copied.size();
+                auto &record = snapshot.backings()[index];
+                record = {L4_INVALID_CAP, backing.size, 0, false, false, false, L4_INVALID_CAP, 0};
+                record.local = true;
+                copied_index.emplace(&backing, index);
+                copied.push_back(&backing);
+            } else if (snapshot.vfork || backing.shared_futex || backing.read_only || backing.memfd ||
+                (backing.mapped_file && backing.mapped_file->shared_protocol())) {
                 index = copied.size();
                 long result = export_shared_backing(*span.backing, child, snapshot.backings()[index]);
                 if (result < 0)
@@ -180,6 +204,12 @@ long copy_mappings(Address_space &space, Native_task &child,
             span.flags, span.prepared, span.dont_fork, span.private_rom, uint16_t(span.label.size()), span.file_base};
         std::memcpy(labels, span.label.data(), span.label.size());
         labels += span.label.size();
+        if (span.backing->local) {
+            auto n = page_records(*span.backing->local, span.offset, span.size, labels);
+            snapshot.mappings()[snapshot.mapping_count-1].local_count = n;
+            snapshot.cow_bytes += n * Page_size;
+            labels += n * sizeof(Page_record);
+        }
     }
     // 同じ親slab上の連続区間をまとめてcopy_inし、Moe IPC回数を削減する。
     std::vector<size_t> order(pooled_backings.size());
@@ -238,6 +268,19 @@ long copy_mappings(Address_space &space, Native_task &child,
     for (size_t m = 0; m < snapshot.mapping_count; ++m)
         if (span_pooled_slot[m] != SIZE_MAX)
             snapshot.mappings()[m].backing = remap[span_pooled_slot[m]];
+    std::unordered_map<l4_cap_idx_t, l4_cap_idx_t> reservations;
+    for (size_t i = 0; i < copied.size(); ++i) {
+        auto const &charge = copied[i]->reservation;
+        if (!charge)
+            continue;
+        auto [entry, fresh] = reservations.try_emplace(charge->token.get().cap());
+        if (fresh) {
+            long rc = child.add_cap(charge->token.get(), L4_CAP_FPAGE_R, &entry->second);
+            if (rc < 0)
+                return rc;
+        }
+        snapshot.backings()[i].reservation = entry->second;
+    }
     snapshot.backing_count = copied.size();
     return 0;
 }
@@ -261,11 +304,46 @@ void restore_regions(Address_space &space, Fork_snapshot const &snapshot)
     }
 }
 
+static void attach_batch(Rm_batch::Request &request)
+{
+    if (!request.count)
+        return;
+    auto memory = L4::Cap<L4Re::Dataspace>(request.slot);
+    auto batch = L4::Cap<Rm_batch>(L4Re::Env::env()->rm().cap());
+    bool writable = std::any_of(request.regions, request.regions + request.count,
+        [](auto const &region) { return region.rights & L4Re::Rm::F::W; });
+    long error = batch->attach_many(request,
+        L4::Ipc::make_cap(memory, writable ? L4_CAP_FPAGE_RW : L4_CAP_FPAGE_R));
+    if (error < 0)
+        fail("Cannot restore a batch of guest mappings", error);
+    request.count = 0;
+}
+
+// 起動時に渡されたslotは子のcap_allocの範囲外。通常のRAIIで最後の
+// munmap時に参照を落とせるよう、子の管理するslotへ移す。
+template<class T>
+static L4Re::Util::Unique_cap<T> import_slot(l4_cap_idx_t slot)
+{
+    auto task = L4Re::Env::env()->task();
+    auto local = L4Re::Util::make_unique_cap<T>();
+    if (!local.is_valid())
+        fail("Cannot allocate a slot for an inherited mapping");
+    auto src = L4::Cap<T>(slot);
+    long rc = l4_error(task->map(task, src.fpage(L4_CAP_FPAGE_RWS),
+                                 local.get().snd_base(L4_MAP_ITEM_GRANT)));
+    if (rc < 0)
+        fail("Cannot receive an inherited mapping", rc);
+    return local;
+}
+
 Restored_backings restore_mappings(Address_space &space, Fork_snapshot const &snapshot, size_t remaining)
 {
     auto labels = snapshot.labels();
     Restored_backings backings;
+    backings.reserve(snapshot.backing_count);
+    std::unordered_map<l4_cap_idx_t, Reservation> reservations;
     std::shared_ptr<Memory_slab> slab;
+    l4_cap_idx_t source_slab = L4_INVALID_CAP;
     for (size_t i = 0; i < snapshot.backing_count; ++i) {
         auto const &record = snapshot.backings()[i];
         if ((record.size & (Page_size - 1)) || (record.offset & (Page_size - 1))
@@ -281,6 +359,8 @@ Restored_backings restore_mappings(Address_space &space, Fork_snapshot const &sn
                     L4::Cap<L4::Semaphore>(record.shared_futex + (i + 1) * L4_CAP_OFFSET));
             backing = import_memfd(L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(record.dataspace)),
                 L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(record.shared_futex)), std::move(semaphores));
+            if (backing && backing->delegated_file && record.size <= backing->memfd_capacity)
+                backing->size = record.size; // 転送後に伸縮しても、継承する写像の範囲は親と合わせる。
             if (!backing || backing->size != record.size || backing->read_only != record.read_only)
                 fail("Cannot restore memfd backing");
         } else {
@@ -288,23 +368,46 @@ Restored_backings restore_mappings(Address_space &space, Fork_snapshot const &sn
             backing->size = record.size;
             backing->file = record.file;
             backing->read_only = record.read_only;
+            if (snapshot.same_files)
+                backing->code_inode = record.code_inode;
             if (L4::Cap<L4::Semaphore>(record.notification).is_valid())
                 backing->change_notification = L4Re::Util::Unique_cap<L4::Semaphore>(
                     L4::Cap<L4::Semaphore>(record.notification));
             backing->pool_offset = record.offset;
             backing->externally_shared = snapshot.vfork || record.read_only;
-            if (record.pooled) {
-                if (!slab || slab->cap.get().cap() != record.dataspace) {
+            if (record.local) {
+                if (!use_page_pool(record.size) || record.file || record.offset || record.pooled ||
+                    record.read_only || record.mapping_protocol || snapshot.vfork)
+                    fail("Invalid local page backing");
+                backing->local = std::make_unique<Local_pages>(record.size);
+            } else if (record.mapping_protocol) {
+                if (!record.file || record.pooled || !record.size || record.offset ||
+                    restore_mapping(record.mapping_protocol, *backing, record.dataspace) < 0)
+                    fail("Cannot restore shared file mapping");
+                backing->externally_shared = true;
+            } else if (record.pooled) {
+                if (!slab || source_slab != record.dataspace) {
+                    source_slab = record.dataspace;
                     slab = std::make_shared<Memory_slab>();
-                    slab->cap = L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(record.dataspace));
+                    slab->cap = import_slot<L4Re::Dataspace>(source_slab);
                 }
                 // 継承後は空いた区間を再利用しないので、連続性の検査だけでよい。
                 if (!record.size || record.offset != slab->size || record.size > Fork_slab_bytes - slab->size)
                     fail("Invalid inherited slab range");
                 slab->size += record.size;
                 backing->slab = slab;
-            } else if (record.size)
-                backing->cap = L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(record.dataspace));
+            } else if (record.size) {
+                backing->cap = import_slot<L4Re::Dataspace>(record.dataspace);
+            }
+            if (L4::Cap<L4::Factory>(record.reservation).is_valid()) {
+                auto &charge = reservations[record.reservation];
+                if (!charge) {
+                    charge = std::make_shared<Commit_charge>();
+                    charge->token = import_slot<L4::Factory>(record.reservation);
+                    charge->inherited = true;
+                }
+                backing->reservation = charge;
+            }
             if (L4::Cap<L4Re::Dataspace>(record.shared_futex).is_valid()) {
                 if (!record.size || record.file || record.offset || record.futex_slots != Shared_futex::Max_waiters)
                     fail("Invalid shared snapshot backing");
@@ -331,6 +434,45 @@ Restored_backings restore_mappings(Address_space &space, Fork_snapshot const &sn
             fail("Cannot restore an ELF reservation");
     }
     uintptr_t previous = 0;
+    space.mappings.spans.reserve(snapshot.mapping_count);
+    // 復元中の領域は重ならない。同じslabの離れた領域を一度のIPCで登録できる。
+    auto meta = L4::Cap<L4::Meta>(L4Re::Env::env()->rm().cap());
+    bool can_batch = l4_error(meta->supports(Rm_batch::Protocol)) > 0;
+    std::unordered_map<l4_cap_idx_t, Rm_batch::Request> batches;
+    bool pending = false;
+    bool pending_slab = false;
+    uintptr_t pending_addr = 0;
+    size_t pending_size = 0;
+    size_t pending_offset = 0;
+    unsigned pending_flags = 0;
+    l4_cap_idx_t pending_cap = L4_INVALID_CAP;
+    auto flush_pending = [&]() {
+        if (!pending)
+            return;
+        L4Re::Rm::Flags rm_flags = L4Re::Rm::F::In_area | L4Re::Rm::F::No_eager_map;
+        if (pending_flags & PF_R) rm_flags |= L4Re::Rm::F::R;
+        if (pending_flags & PF_W) rm_flags |= L4Re::Rm::F::W;
+        if (pending_flags & PF_X) rm_flags |= L4Re::Rm::F::X;
+        pending = false;
+        if (can_batch && pending_slab) {
+            auto &request = batches[pending_cap];
+            request.slot = pending_cap;
+            request.regions[request.count++] = {
+                pending_addr, pending_size, pending_offset, rm_flags.raw & L4Re::Rm::F::RWX};
+            if (request.count == std::size(request.regions))
+                attach_batch(request);
+            return;
+        }
+        l4_addr_t addr = pending_addr;
+        long error = L4Re::Env::env()->rm()->attach(&addr, pending_size, rm_flags,
+            L4::Ipc::make_cap(L4::Cap<L4Re::Dataspace>(pending_cap),
+                              pending_flags & PF_W ? L4_CAP_FPAGE_RW : L4_CAP_FPAGE_R),
+            pending_offset);
+        if (error < 0)
+            fail("Cannot restore a coalesced guest mapping", error);
+        if (addr != pending_addr)
+            fail("The RM changed a fixed guest mapping address");
+    };
     for (size_t i = 0; i < snapshot.mapping_count; ++i) {
         auto const &record = snapshot.mappings()[i];
         if (!record.size || record.address < previous || !space.managed_range(record.address, record.size)
@@ -355,14 +497,47 @@ Restored_backings restore_mappings(Address_space &space, Fork_snapshot const &sn
         mapping.file_base = record.file_base;
         labels += record.label_size;
         remaining -= record.label_size;
-        if (long error = attach_mapping(space, mapping, true); error < 0) {
-            log_fork("[capcomp-fork] map=%zu address=%#lx bytes=%zu offset=%zu flags=%u label=%s\n",
-                     i, record.address, record.size, record.offset, record.flags, mapping.label.c_str());
-            fail("Cannot restore a guest mapping", error);
+        if (record.local_count) {
+            if (!backing->local || record.local_count > remaining / sizeof(Page_record) ||
+                !import_pages(*backing->local, record.offset, record.size, labels, record.local_count))
+                fail("Invalid inherited page list");
+            labels += record.local_count * sizeof(Page_record);
+            remaining -= record.local_count * sizeof(Page_record);
+        }
+        size_t sz = mapping.mapped_size();
+        if (mapping.flags && sz) {
+            l4_cap_idx_t cap = backing->dataspace().cap();
+            size_t off = backing->pool_offset + mapping.offset;
+            if (!backing->local && !backing->direct_page && !backing->memfd) {
+                if (pending && cap == pending_cap && mapping.flags == pending_flags
+                    && mapping.address == pending_addr + pending_size
+                    && off == pending_offset + pending_size) {
+                    pending_size += sz;
+                } else {
+                    flush_pending();
+                    pending = true;
+                    pending_addr = mapping.address;
+                    pending_size = sz;
+                    pending_offset = off;
+                    pending_flags = mapping.flags;
+                    pending_cap = cap;
+                    pending_slab = bool(backing->slab);
+                }
+            } else {
+                flush_pending();
+                if (long error = attach_mapping(space, mapping, true); error < 0) {
+                    log_fork("[capcomp-fork] map=%zu address=%#lx bytes=%zu offset=%zu flags=%u label=%s\n",
+                             i, record.address, record.size, record.offset, record.flags, mapping.label.c_str());
+                    fail("Cannot restore a guest mapping", error);
+                }
+            }
         }
         previous = mapping.end();
         space.mappings.spans.push_back(std::move(mapping));
     }
+    flush_pending();
+    for (auto &entry : batches)
+        attach_batch(entry.second);
     return backings;
 }
 }

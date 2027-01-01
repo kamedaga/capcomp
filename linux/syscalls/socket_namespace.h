@@ -52,7 +52,7 @@ struct Unix_socket {
     std::shared_ptr<Process_family> family;
     size_t backlog = 0;
     bool listening = false, connecting = false;
-    uint32_t peer_pid = 0;
+    uint32_t peer_pid = 0, peer_uid = 0, peer_gid = 0;
     uint64_t send_timeout_us = 0, receive_timeout_us = 0;
     bool passcred = false;
     std::vector<L4Re::Util::Unique_cap<L4::Semaphore>> waiters;

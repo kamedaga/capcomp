@@ -10,7 +10,7 @@
 
 namespace Capcomp {
 // ローカルの一時写像とCapabilityの寿命をまとめ、失敗経路でも回収する。
-bool same_dataspace(L4::Cap<L4Re::Dataspace> first, L4::Cap<L4Re::Dataspace> second);
+bool same_object(L4::Cap<void> first, L4::Cap<void> second);
 
 struct Local_dataspace {
     ~Local_dataspace();
@@ -33,9 +33,11 @@ struct Shared_offset {
 };
 // fd表が別でもopen file descriptionの位置は共有する。readv全体を一つの更新にする。
 class Position_lock {
+    std::lock_guard<std::mutex> local;
     Shared_offset *shared;
 public:
-    explicit Position_lock(File_description &file) : shared(file.shared_offset.get())
+    explicit Position_lock(File_description &file)
+    : local(file.position_mutex), shared(file.shared_offset.get())
     {
         if (shared)
             while (__atomic_exchange_n(&shared->value().locked, 1, __ATOMIC_ACQUIRE))

@@ -34,10 +34,9 @@ long add_counter(Thread_state &thread, Event_fd &event, Io_vector const &vector)
     if (vector.size != sizeof(uint64_t))
         return -EINVAL;
     auto &space = *thread.process->address_space;
-    if (!space.readable(vector.base, sizeof(uint64_t)))
-        return -EFAULT;
     uint64_t value;
-    std::memcpy(&value, reinterpret_cast<void const *>(vector.base), sizeof(value));
+    if (!Guest_access(space).load(vector.base, value))
+        return -EFAULT;
     if (value == UINT64_MAX)
         return -EINVAL;
     auto &counter = event.counter();
@@ -54,7 +53,7 @@ long add_counter(Thread_state &thread, Event_fd &event, Io_vector const &vector)
         }
         if (__atomic_load_n(&counter.flags, __ATOMIC_RELAXED) & O_NONBLOCK)
             return -EAGAIN;
-        long result = wait_shared_event(thread, event.event, &counter.sequence, expected);
+        long result = event.wait(thread, expected);
         if (result < 0 && result != -EAGAIN)
             return result;
     }
@@ -67,36 +66,44 @@ long read_counter(Thread_state &thread, Event_fd &event, Io_vector const *vector
     auto &counter = event.counter();
     auto &space = *thread.process->address_space;
     for (;;) {
-        // 待機中のmunmapにも対応し、消費する8 byteだけを検査する。
-        size_t checked = 0;
-        for (size_t i = 0; i < count && checked < sizeof(uint64_t); ++i) {
-            size_t bytes = std::min<size_t>(sizeof(uint64_t) - checked, vectors[i].size);
-            if (bytes && !space.writable(vectors[i].base, bytes))
-                return -EFAULT;
-            checked += bytes;
-        }
-        uint32_t expected = __atomic_load_n(&counter.sequence, __ATOMIC_ACQUIRE);
-        uint64_t current = __atomic_load_n(&counter.value, __ATOMIC_ACQUIRE);
-        if (current) {
-            uint64_t value = counter.semaphore_mode ? 1 : current;
-            if (!__atomic_compare_exchange_n(&counter.value, &current, current - value, false,
-                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                continue;
-            size_t copied = 0;
-            auto source = reinterpret_cast<unsigned char const *>(&value);
-            for (size_t i = 0; i < count && copied < sizeof(value); ++i) {
-                size_t bytes = std::min<size_t>(sizeof(value) - copied, vectors[i].size);
-                if (bytes)
-                    std::memcpy(reinterpret_cast<void *>(vectors[i].base), source + copied, bytes);
-                copied += bytes;
+        uint32_t expected;
+        bool consumed = false;
+        {
+            Guest_access access(space);
+            // 待機中のmunmapにも対応し、消費する8 byteだけを検査する。
+            size_t checked = 0;
+            for (size_t i = 0; i < count && checked < sizeof(uint64_t); ++i) {
+                size_t bytes = std::min<size_t>(sizeof(uint64_t) - checked, vectors[i].size);
+                if (bytes && !space.writable(vectors[i].base, bytes))
+                    return -EFAULT;
+                checked += bytes;
             }
+            expected = __atomic_load_n(&counter.sequence, __ATOMIC_ACQUIRE);
+            uint64_t current = __atomic_load_n(&counter.value, __ATOMIC_ACQUIRE);
+            if (current) {
+                uint64_t value = counter.semaphore_mode ? 1 : current;
+                if (!__atomic_compare_exchange_n(&counter.value, &current, current - value, false,
+                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                    continue;
+                size_t copied = 0;
+                auto source = reinterpret_cast<unsigned char const *>(&value);
+                for (size_t i = 0; i < count && copied < sizeof(value); ++i) {
+                    size_t bytes = std::min<size_t>(sizeof(value) - copied, vectors[i].size);
+                    if (bytes)
+                        std::memcpy(reinterpret_cast<void *>(vectors[i].base), source + copied, bytes);
+                    copied += bytes;
+                }
+                consumed = true;
+            }
+        }
+        if (consumed) {
             // 飽和で待っていたwriterにも空きができたことを通知する。
             event.notify(Ready_write);
-            return sizeof(value);
+            return sizeof(uint64_t);
         }
         if (__atomic_load_n(&counter.flags, __ATOMIC_RELAXED) & O_NONBLOCK)
             return -EAGAIN;
-        long result = wait_shared_event(thread, event.event, &counter.sequence, expected);
+        long result = event.wait(thread, expected);
         if (result < 0 && result != -EAGAIN)
             return result;
     }
@@ -108,18 +115,39 @@ Event_fd::Counter &Event_fd::counter()
     return *reinterpret_cast<Counter *>(event.page.data + Counter_offset);
 }
 
+long Event_fd::wait(Thread_state &thread, uint32_t expected)
+{
+    if (!published.load()) {
+        ++sleepers;
+        long result = wait_local_event(thread, &counter().sequence, expected, published);
+        --sleepers;
+        return result;
+    }
+    Files_guard files;
+    return wait_shared_event(thread, event, &counter().sequence, expected);
+}
+
 void Event_fd::notify(uint32_t events)
 {
     // 値を書き換えた後で世代を進める。照合・待機登録の間の通知を失わない。
-    __atomic_add_fetch(&counter().sequence, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&counter().sequence, 1, __ATOMIC_SEQ_CST);
     readiness.notify(events);
-    wake_shared_event(nullptr, event);
+    if (published.load()) {
+        Files_guard files;
+        wake_shared_event(nullptr, event);
+    } else if (sleepers.load())
+        wake_local_event(&counter().sequence);
 }
 
 long Event_fd::publish()
 {
     long result = event.prepare(Eventfd_waiters);
-    return result < 0 ? result : readiness.prepare();
+    if (result < 0) return result;
+    // 公開と待機登録の競合は待機列のロック下で解決する。登録済みの
+    // 読み手・書き手は値を再検査してから共有待機表に移る。
+    if (!published.exchange(true))
+        wake_local_event(&counter().sequence);
+    return readiness.prepare();
 }
 
 long create_eventfd(Thread_state &thread, Registers const &r)
@@ -198,7 +226,7 @@ std::shared_ptr<Event_fd> import_eventfd(L4Re::Util::Unique_cap<L4Re::Dataspace>
 {
     for (auto const &entry : objects)
         if (auto event = entry.lock())
-            if (same_dataspace(event->event.page.cap.get(), page.get()))
+            if (same_object(event->event.page.cap.get(), page.get()))
                 return event;
     auto event = std::make_shared<Event_fd>();
     event->event.page.cap = std::move(page);
@@ -206,6 +234,7 @@ std::shared_ptr<Event_fd> import_eventfd(L4Re::Util::Unique_cap<L4Re::Dataspace>
         return {};
     event->readiness.restore(event->counter().readiness, std::move(irqs));
     event->event.slots = Eventfd_waiters;
+    event->published.store(true);
     for (size_t i = 0; i < semaphores.size(); ++i)
         event->event.semaphores[i] = std::move(semaphores[i]);
     if (!assign_owner(*event))

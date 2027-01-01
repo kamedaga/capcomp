@@ -6,6 +6,7 @@
 #include "syscalls/identity.h"
 #include "syscalls/seccomp.h"
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -163,7 +164,8 @@ struct Thread_state {
     // native IPCやTLSの途中では破棄しない。停止用IPと、その前の復帰先をスレッド別に保持する。
     uintptr_t native_thread = 0;
     uintptr_t parked_ip = 0;
-    Thread_phase phase = Thread_phase::Guest;
+    // 別の CPU が Files や Process の下で終了を調べる間にも、本人は入口を通過できる。
+    std::atomic<Thread_phase> phase{Thread_phase::Guest};
     bool exited() const { return phase == Thread_phase::Exited; }
     std::pair<std::string, std::string> creation_xattr;
     uintptr_t clear_child_tid = 0;

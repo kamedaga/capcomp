@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <map>
+#include <mutex>
 
 namespace Capcomp {
 namespace {
@@ -119,6 +121,45 @@ bool copy_buffers(L4::Cap<L4Re::Dataspace> destination)
         l4_error(task->map(task, buffers().fpage(L4_CAP_FPAGE_RW), destination.snd_base())) >= 0;
 }
 
+// 全DRM fdで同一のページ表を使う。munmapで最後の参照を落とす経路は
+// Filesの排他外でも動くため、割当と返却はこの表のロックで同期する。
+static_assert(Page_size == Page_bytes && Buffer_bytes <= Memory_slab::Large_bytes);
+std::mutex gem_mutex;
+std::array<std::shared_ptr<Memory_slab>, Pool_count> gem_pools;
+
+long open_pool(unsigned index)
+{
+    auto slab = std::make_shared<Memory_slab>();
+    slab->size = Buffer_bytes;
+    slab->cap = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
+    if (!slab->cap.is_valid()) return -ENOMEM;
+    if (!index) {
+        size_t reserved;
+        if (!copy_buffers(slab->cap.get()) || !slab->take(Command_bytes, reserved))
+            return -ENOMEM;
+    } else {
+        Request req{};
+        req.op = Op::Buffers;
+        req.id = index;
+        long error = call(req, L4::Cap<void>(), slab->cap.get());
+        if (error < 0) return error;
+    }
+    gem_pools[index] = std::move(slab);
+    return 0;
+}
+
+void release_pages(unsigned index, size_t offset, size_t size)
+{
+    auto &slab = gem_pools[index];
+    slab->release(offset, size);
+    if (index && slab->empty()) {
+        Request req{};
+        req.op = Op::Release_pool;
+        req.id = index;
+        if (call(req) == 0) slab.reset();
+    }
+}
+
 struct Gem : Memory_backing {
     uint32_t handle = 0, width = 0, height = 0;
     // GPU専用の共有画像の寿命は各Taskが持つgate参照で決まる。
@@ -126,16 +167,16 @@ struct Gem : Memory_backing {
     ~Gem()
     {
         if (handle && !token.is_valid()) {
+            std::lock_guard lock(gem_mutex);
             Request req{};
             req.op = Op::Close;
             req.id = handle;
-            call(req);
+            if (call(req) == 0)
+                release_pages(pool_index(handle), pool_offset, size);
         }
     }
 };
 
-// ハンドルを閉じてもmmapや表示中のFBが残る間は領域を再利用しない。
-std::weak_ptr<Gem> slots[Slots];
 std::shared_ptr<Gem> scanout;
 
 template<class T>
@@ -169,11 +210,14 @@ bool receive_dma_buf(File_object &file, L4Re::Util::Unique_cap<void> token)
 struct Drm_file {
     Kms kms;
     Local_dataspace exchange;
-    std::shared_ptr<Gem> handles[Slots];
-    std::shared_ptr<Gem> frames[Slots];
+    std::map<unsigned, std::shared_ptr<Gem>> handles, frames;
     bool display = false;
 
-    Gem *get(unsigned id) { return id < Slots ? handles[id].get() : nullptr; }
+    Gem *get(unsigned id) const
+    {
+        auto it = handles.find(id);
+        return it == handles.end() ? nullptr : it->second.get();
+    }
 
     long create(Create &c)
     {
@@ -198,44 +242,57 @@ struct Drm_file {
             return 0;
         }
         if (!exchange.data) return -EACCES;
-        unsigned id = 1;
-        while (id < Shared_begin && !slots[id].expired())
-            ++id;
-        if (id == Shared_begin)
-            return -ENOSPC;
         auto gem = std::make_shared<Gem>();
         gem->size = std::max<size_t>(Page_size, l4_round_page(c.size));
         gem->width = c.resource.width;
         gem->height = c.resource.height;
-        size_t offset = Command_bytes;
-        for (;;) {
-            size_t start = offset;
-            for (auto &slot : slots)
-                if (auto used = slot.lock())
-                    if (offset < used->pool_offset + used->size && used->pool_offset < offset + gem->size)
-                        offset = used->pool_offset + used->size;
-            if (offset + gem->size > Buffer_bytes)
-                return -ENOMEM;
-            if (start == offset)
-                break;
+        std::lock_guard lock(gem_mutex);
+        // 既存の領域の隙間を優先する。連続した空きがなければ別の
+        // Dataspace を追加する。従来の固定セッションは先頭領域だけを使う。
+        unsigned limit = render.is_valid() ? Pool_count : 1;
+        unsigned index = 0, free_index = limit;
+        size_t offset = 0;
+        for (; index < limit; ++index) {
+            auto &slab = gem_pools[index];
+            if (slab) {
+                if (slab->take(gem->size, offset)) break;
+                continue;
+            }
+            size_t available = index ? Buffer_bytes : Buffer_bytes - Command_bytes;
+            if (free_index == limit && gem->size <= available)
+                free_index = index;
         }
-        gem->pool_offset = offset;
-        gem->cap = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
-        if (!copy_buffers(gem->cap.get()))
-            return -ENOMEM;
-        memset(exchange.data + offset, 0, gem->size);
+        if (index == limit) {
+            if (free_index == limit) return -ENOMEM;
+            index = free_index;
+            long result = open_pool(index);
+            if (result < 0) return result;
+            if (!gem_pools[index]->take(gem->size, offset)) return -ENOMEM;
+        }
+
         Request req{};
         req.op = Op::Create;
-        req.id = id;
+        req.id = index * Pool_pages + offset / Page_size;
         req.offset = offset;
         req.size = gem->size;
         req.resource = c.resource;
-        long result = call(req);
-        if (result < 0)
+        auto &slab = gem_pools[index];
+        // 追加領域は必要な範囲だけをゲストにmmapする。
+        long result = 0;
+        if (!index)
+            memset(exchange.data + offset, 0, gem->size);
+        else if (slab->cap->clear(offset, gem->size) < 0)
+            result = -EIO;
+        if (!result) result = call(req);
+        if (result < 0) {
+            release_pages(index, offset, gem->size);
             return result;
-        gem->handle = c.handle = id;
-        c.id = resource_id(session, id);
-        slots[id] = handles[id] = gem;
+        }
+        gem->slab = slab;
+        gem->pool_offset = offset;
+        gem->handle = c.handle = req.id;
+        c.id = resource_id(session, req.id);
+        handles[c.handle] = gem;
         return 0;
     }
 };
@@ -281,9 +338,10 @@ std::shared_ptr<Memory_backing> drm_mapping(File_object &file, uint64_t offset, 
 {
     if (!file.drm)
         return !dma_buf_token(file).is_valid() && !offset && size <= file.size ? file.shared_backing : nullptr;
-    for (auto const &gem : file.drm->handles)
-        if (gem && !gem->token.is_valid() && gem->pool_offset == offset && size <= gem->size)
-            return gem;
+    if (offset >= uint64_t(Shared_begin) * Page_size || offset % Page_size) return {};
+    auto it = file.drm->handles.find(offset / Page_size);
+    if (it != file.drm->handles.end() && size <= it->second->size)
+        return it->second;
     return {};
 }
 
@@ -323,7 +381,7 @@ long drm_ioctl(Thread_state &thread, Registers const &r)
     case 0x09: { // GEM_CLOSE
         auto p = argument<uint64_t>(space, r);
         if (!p || !drm.get(uint32_t(*p))) return -EINVAL;
-        drm.handles[uint32_t(*p)].reset();
+        drm.handles.erase(uint32_t(*p));
         return 0;
     }
     case 0x2d: { // PRIME_HANDLE_TO_FD
@@ -406,7 +464,7 @@ long drm_ioctl(Thread_state &thread, Registers const &r)
         auto m = argument<Map>(space, r);
         if (!m || !drm.get(m->handle)) return -EINVAL;
         if (drm.get(m->handle)->token.is_valid()) return -ENOTSUP;
-        m->offset = drm.get(m->handle)->pool_offset;
+        m->offset = uint64_t(m->handle) * Page_size;
         return 0;
     }
     case 0x46: // TRANSFER_FROM_HOST
@@ -440,8 +498,8 @@ long drm_ioctl(Thread_state &thread, Registers const &r)
         auto fb = argument<Framebuffer>(space, r);
         if (!fb || !drm.get(fb->handles[0])) return -EINVAL;
         auto gem = drm.handles[fb->handles[0]];
-        constexpr uint32_t Xrgb8888 = 0x34325258, Abgr8888 = 0x34324241;
-        if ((fb->format != Xrgb8888 && fb->format != Abgr8888) || fb->flags ||
+        constexpr uint32_t Xrgb8888 = 0x34325258, Abgr8888 = 0x34324241, Xbgr8888 = 0x34324258;
+        if ((fb->format != Xrgb8888 && fb->format != Abgr8888 && fb->format != Xbgr8888) || fb->flags ||
             fb->width != gem->width || fb->height != gem->height ||
             fb->offsets[0] || fb->pitches[0] != 4*fb->width) return -EINVAL;
         drm.frames[gem->handle] = gem;
@@ -452,15 +510,15 @@ long drm_ioctl(Thread_state &thread, Registers const &r)
         if (!drm.display) return -EACCES;
         if (!space.readable(r.rdx, 4)) return -EFAULT;
         uint32_t id = *reinterpret_cast<uint32_t *>(r.rdx);
-        if (id >= Slots || !drm.frames[id]) return -ENOENT;
+        if (id >= Slots || !drm.frames.count(id)) return -ENOENT;
         if (scanout == drm.frames[id]) return -EBUSY;
-        drm.frames[id].reset();
+        drm.frames.erase(id);
         return 0;
     }
     case 0xa2: { // MODE_SETCRTC
         if (!drm.display) return -EACCES;
         auto crtc = argument<Crtc>(space, r);
-        if (!crtc || crtc->fb >= Slots || !drm.frames[crtc->fb] || crtc->id != 1 ||
+        if (!crtc || crtc->fb >= Slots || !drm.frames.count(crtc->fb) || crtc->id != 1 ||
             crtc->x || crtc->y || !crtc->valid || crtc->count != 1 ||
             !space.readable(crtc->connectors, 4) ||
             *reinterpret_cast<uint32_t *>(crtc->connectors) != 1) return -EINVAL;
@@ -477,7 +535,7 @@ long drm_ioctl(Thread_state &thread, Registers const &r)
         int32_t *fence = nullptr;
         long status = drm.kms.ioctl(space, r, frame, fence);
         if (status < 0) return status;
-        if (frame >= Slots || (frame && !drm.frames[frame])) return -ENOENT;
+        if (frame >= Slots || (frame && !drm.frames.count(frame))) return -ENOENT;
         if (status == 1) return 0;
         if (frame) {
             req.op = Op::Display;

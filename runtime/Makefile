@@ -3,7 +3,7 @@ TARGET = capcomp-runtime
 SYSTEMS = amd64-l4f
 SRC_CC = main.cc cap_slots.cc
 SRC_S = vfprintf.S
-REQUIRES_LIBS = l4re-util libstdc++ libpthread zlib
+REQUIRES_LIBS = rtc l4re-util libstdc++ libpthread zlib
 PRIVATE_INCDIR = $(CAPCOMP_DIR)/build $(CAPCOMP_DIR)/include
 CXXFLAGS += -DL4SYS_USE_UTCB_WRAP -std=c++17 -Wall -Wextra -Werror -fno-exceptions -fno-rtti -mno-red-zone
 # 単独ビルドとサブモジュールでデバッグ情報のパスを揃える。

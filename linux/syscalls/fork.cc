@@ -3,6 +3,7 @@
 #include "../bootstrap.h"
 #include "lifecycle.h"
 #include "fork_snapshot.h"
+#include "archive.h"
 #include "temporary.h"
 #include "control.h"
 #include <l4/re/env>
@@ -60,8 +61,9 @@ long inherit_named_capabilities(Native_task &child, Task_setup const &setup)
     for (auto cap = L4Re::Env::env()->initial_caps(); cap && cap->flags != ~0UL; ++cap) {
         // 新しい管理用gateが増えても、明示したデータと通常のI/O以外は子に配らない。
         static constexpr Guest_setup::Inherited_cap defaults[] = {
-            {"linux_memory", L4_CAP_FPAGE_RS}, {"linux_process", L4_CAP_FPAGE_RS},
-            {"linux_files", L4_CAP_FPAGE_R}, {"linux_archive", L4_CAP_FPAGE_R},
+            {"linux_memory", L4_CAP_FPAGE_RS}, {"linux_commit", L4_CAP_FPAGE_RS},
+            {"linux_process", L4_CAP_FPAGE_RS},
+            {"rtc", L4_CAP_FPAGE_R}, {"linux_files", L4_CAP_FPAGE_R}, {"linux_archive", L4_CAP_FPAGE_R},
             {"linux_stdout", L4_CAP_FPAGE_R}, {"linux_stdin", L4_CAP_FPAGE_RW},
             {"linux_tty", L4_CAP_FPAGE_RW}, {"linux_tmp", L4_CAP_FPAGE_RW},
             {"linux_dirs", L4_CAP_FPAGE_RW}, {"linux_net_admin", L4_CAP_FPAGE_RW},
@@ -187,14 +189,18 @@ long clone_process(Thread_state &thread, Registers const &r, std::unique_ptr<Tas
         return -EFAULT;
     if ((flags & Clone_settls) && r.r8 >= 0x0000800000000000ULL)
         return -EPERM;
+    bool new_budget = std::any_of(native.named_caps.begin(), native.named_caps.end(),
+                                  [](auto const &cap) { return !std::strcmp(cap.name, "linux_pool"); });
+    result = fork_pool(space, native, !new_budget, vfork);
+    if (result < 0) return native_error(result, "page-pool");
     auto image = std::make_unique<Local_dataspace>();
     // 名前のない写像にも固定長のパス領域を予約すると、forkごとに大きな空きが生じる。
     size_t capacity = space.mappings.spans.size();
     size_t names = thread.filesystem->root->file_names.size() + 2 * thread.filesystem->binds.size();
     const auto &entries = thread.files->entries();
     for (auto const &entry : entries)
-        if (entry.description && !entry.description->object->ops &&
-            entry.description->object->kind == File_object::Kind::Directory)
+        // copy_filesはモジュールが提供するディレクトリにもパスを保存する。
+        if (entry.description && entry.description->object->kind == File_object::Kind::Directory)
             names += 1 + entry.description->object->directory_entries.size();
     if (capacity > Max_mappings || names > Max_snapshot_names)
         return -ENOMEM;
@@ -203,9 +209,14 @@ long clone_process(Thread_state &thread, Registers const &r, std::unique_ptr<Tas
                                [](auto const &entry) { return bool(entry.description); });
     size_t instructions = thread.filter ? thread.filter->size() : 0;
     size_t bytes = Fork_snapshot::bytes(capacity, names, fds, instructions);
+    size_t pool_pages = 0;
     for (auto const &span : space.mappings.spans)
-        if (vfork || !span.dont_fork)
+        if (vfork || !span.dont_fork) {
             bytes += span.label.size();
+            if (span.backing->local)
+                pool_pages += page_records(*span.backing->local, span.offset, span.size, nullptr);
+        }
+    bytes += pool_pages * sizeof(Page_record);
     result = image->allocate((bytes + Page_size - 1) & ~(Page_size - 1), memory);
     if (result < 0)
         return native_error(result);
@@ -290,6 +301,11 @@ long clone_process(Thread_state &thread, Registers const &r, std::unique_ptr<Tas
     result = inherit_named_capabilities(native, setup);
     if (result < 0)
         return result;
+    if (snapshot.immutable_files) {
+        snapshot.archive_index = share_archive_index(native);
+        if (std::any_of(copied.begin(), copied.end(), [](auto b) { return b->code_inode != 0; }))
+            snapshot.same_files = same_file_namespace(native);
+    }
     size_t cow_bytes = snapshot.cow_bytes, eager_bytes = snapshot.eager_bytes;
     result = image->detach();
     if (result < 0)
@@ -307,10 +323,15 @@ long clone_process(Thread_state &thread, Registers const &r, std::unique_ptr<Tas
         return -EAGAIN;
     result = start_child(thread.process, child, setup.ready_timeout_seconds);
     if (result < 0) return result;
+    // 子の起動に失敗した場合、親だけが使う予約は引き続き再利用できる。
+    for (auto backing : copied)
+        if (backing->reservation)
+            backing->reservation->inherited = true;
     if (flags & Clone_parent_settid)
         Guest_access(space).store(r.rdx, child->pid);
-    log_fork("[capcomp-fork] parent=%u child=%u method=%s cow_bytes=%zu eager_bytes=%zu\n",
-             process.pid, child->pid, vfork ? "vfork-shared" : "moe-cow", cow_bytes, eager_bytes);
+    auto method = vfork ? "vfork-shared" : pool_pages ? "pool+moe-cow" : "moe-cow";
+    log_fork("[capcomp-fork] parent=%u child=%u method=%s cow_bytes=%zu eager_bytes=%zu pool_pages=%zu\n",
+             process.pid, child->pid, method, cow_bytes, eager_bytes, pool_pages);
     if (vfork) {
         // 親のnative stackで待つ間、子だけが共有guest stackを使う。exec完了か終了まで復帰しない。
         while (!child->vfork_done && !child->exited)
@@ -383,8 +404,10 @@ int restore_fork_child()
     space.interpreter = snapshot.interpreter;
     space.memory = env->get_cap<L4Re::Mem_alloc>("linux_memory");
     process.filesystem->root->capability = env->get_cap<L4Re::Namespace>("linux_files");
-    // 親のnative写像やcacheは転送せず、不変性の約束と容量上限だけを引き継ぐ。
+    // 親の写像やファイルキャッシュは引き継がない。アーカイブ索引だけは同一性を確認済み。
     process.filesystem->root->immutable = snapshot.immutable_files;
+    if (snapshot.immutable_files)
+        inherit_archive_index(snapshot.archive_index);
     process.filesystem->root->cache_bytes = snapshot.file_cache_bytes;
     for (size_t i = 0; i < snapshot.name_count; ++i)
         if (!std::memchr(snapshot.names()[i], 0, sizeof(snapshot.names()[i])))
@@ -416,9 +439,13 @@ int restore_fork_child()
     space.private_barrier = snapshot.private_barrier;
     if (use_ibtpoline && !switch_guest_gs)
         fail("Invalid IBTpoline snapshot");
+    init_page_pool(true);
+    bind_pager(thread.execution);
     restore_regions(space, snapshot);
     size_t header = Fork_snapshot::bytes(snapshot.capacity, snapshot.name_count, snapshot.fd_count, snapshot.filter_count);
     auto backings = restore_mappings(space, snapshot, stats.size - header);
+    if (snapshot.same_files)
+        process.filesystem->root->inherit_code(space);
     // 親からDataspace全体をRWで写像すると、TIDの4バイトのためにCoWが全て解除される。
     // 子の実行を再開する前に、その仮想番地へ直接書き込む。
     if (snapshot.set_child_tid) {
@@ -475,6 +502,7 @@ int restore_fork_child()
     if (thread.next_image)
         status = run_exec_images(thread);
     finish_runtime();
+    process.address_space->retire_task();
     status = process.exit_status;
     return status;
 }
