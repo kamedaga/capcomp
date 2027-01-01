@@ -64,6 +64,7 @@ public:
     State_release(State_release const &) = delete;
     State_release &operator=(State_release const &) = delete;
 };
+void wait_for_object_retry();
 void wait_state_change();
 int wait_state_change_until(timespec const &deadline);
 void notify_state_change();

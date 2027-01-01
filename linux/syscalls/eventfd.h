@@ -4,17 +4,15 @@
 #include "pipe.h"
 
 namespace Capcomp {
-constexpr size_t Eventfd_waiters = 8;
-constexpr size_t Eventfd_caps = 1 + Eventfd_waiters + Readiness_observers;
+constexpr size_t Eventfd_caps = 1 + Futex_cap_count + 1;
 
 // eventfd専用のDataspaceに値・状態flag・待機表をまとめる。
-struct Event_fd {
+struct Event_fd : std::enable_shared_from_this<Event_fd> {
     struct Counter {
         uint64_t magic;
         uint64_t value;
         uint32_t sequence;
         uint32_t flags;
-        uint32_t next_owner;
         uint32_t semaphore_mode;
         Readiness_state readiness;
     };
@@ -35,5 +33,6 @@ long transfer_eventfd(Thread_state &thread, File_description &file, Io_vector co
 unsigned eventfd_events(File_description &file);
 long snapshot_eventfd(Event_fd &event, Native_task &child, l4_cap_idx_t &slot);
 std::shared_ptr<Event_fd> import_eventfd(L4Re::Util::Unique_cap<L4Re::Dataspace> page,
-                          std::array<L4Re::Util::Unique_cap<L4::Semaphore>, Eventfd_waiters> semaphores, Readiness_caps irqs);
+                          Futex_caps notifications, Shared_directory names,
+                          uint32_t owner = 0);
 }

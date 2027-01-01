@@ -1,7 +1,9 @@
+#include "resources.h"
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "guest.h"
+#include "state.h"
 #include "syscalls/lifecycle.h"
 #include <pthread-l4.h>
 #include <l4/sys/ipc.h>
@@ -42,7 +44,8 @@ void null_fault(int, siginfo_t *info, void *frame)
     ctx->anchor[6] = ip;
     ctx->fault_address = address;
     ctx->fault_error = regs[REG_ERR];
-    ctx->page_fault = true;
+    ctx->fault_trap = 14;
+    ctx->fault_signal = SIGSEGV;
     regs[REG_RIP] = reinterpret_cast<uintptr_t>(capcomp_gs_async_entry);
 }
 
@@ -142,7 +145,19 @@ bool plan_site(ZydisDecoder const &decoder, unsigned char const *code, size_t si
 }
 
 // fork先はMoeのRMを直接使うためITASがない。例外IPCから元のPCを取り出し、
-// 通常起動時と同じ非同期入口でゲストのSIGSEGVハンドラに渡す。
+// ゲストの同期例外を発生元のスレッドで配送する。
+unsigned guest_signal(unsigned long trap)
+{
+    switch (trap) {
+    case 0: return SIGFPE;  // #DE
+    case 3: return SIGTRAP; // #BP
+    case 6: return SIGILL;  // #UD
+    case 13:               // #GP
+    case 14: return SIGSEGV;
+    default: return 0;
+    }
+}
+
 void *receive_faults(void *)
 {
     for (;;) {
@@ -154,12 +169,22 @@ void *receive_faults(void *)
         auto &ctx = *reinterpret_cast<Execution_context *>(label & ~3UL);
         auto regs = l4_utcb_exc();
         auto pc = l4_utcb_exc_pc(regs);
-        if (regs->trapno != 14 || pc < Lowest_mmap_start || pc >= Mmap_large_end)
+        unsigned signal = guest_signal(regs->trapno);
+        if (!signal || pc < Lowest_mmap_start || pc >= Mmap_large_end) {
+            // forkやシグナル配送中は高速入口のPID/TIDキャッシュが無効になる。
+            // 例外IPC中は送信元が停止しているので、実際のスレッド情報を使う。
+            auto const &thread = *ctx.thread;
+            std::printf("[linux-comp] exception pid=%u tid=%u trap=%lu pc=%#lx address=%#lx error=%#lx "
+                        "sp=%#lx bp=%#lx ax=%#lx r13=%#lx r14=%#lx r15=%#lx\n",
+                        thread.process->pid, thread.tid, regs->trapno, pc, regs->pfa, regs->err,
+                        regs->sp, regs->rbp, regs->rax, regs->r13, regs->r14, regs->r15);
             fail("Unexpected native thread exception");
+        }
         ctx.anchor[6] = pc;
-        ctx.fault_address = regs->pfa;
+        ctx.fault_address = regs->trapno == 14 ? regs->pfa : 0;
         ctx.fault_error = regs->err;
-        ctx.page_fault = true;
+        ctx.fault_trap = regs->trapno;
+        ctx.fault_signal = signal;
         l4_utcb_exc_pc_set(regs, reinterpret_cast<uintptr_t>(capcomp_gs_async_entry));
         l4_ipc_reply(L4_INVALID_CAP, l4_utcb(), l4_msgtag(0, L4_UTCB_EXCEPTION_REGS_SIZE, 0, 0),
                      L4_IPC_NEVER);
@@ -181,7 +206,7 @@ void bind_child_fault_handler(Execution_context &context)
     }
     // 例外を起こしたThreadは返信まで停止している。gateのラベルで復帰先を識別する。
     thread_local auto gate = L4Re::Util::make_unique_cap<L4::Ipc_gate>();
-    auto factory = L4Re::Env::env()->factory();
+    auto factory = resource_caps().kernel;
     if (!gate.is_valid() || l4_error(factory->create_gate(gate.get(), receiver,
         reinterpret_cast<uintptr_t>(&context))) < 0)
         fail("Cannot create exception gate");

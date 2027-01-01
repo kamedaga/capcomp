@@ -635,6 +635,7 @@ enum { Private_wait_bits = 128 + 9, Private_wake_bits = 128 + 10, Private_move =
 
 struct futex_race {
     int words[65];
+    struct timespec limit;
     pthread_barrier_t start;
 };
 
@@ -646,11 +647,8 @@ struct futex_arg {
 static void *wait_requeued(void *arg)
 {
     struct futex_arg *a = arg;
-    struct timespec limit;
-    clock_gettime(CLOCK_MONOTONIC, &limit);
-    limit.tv_sec += 3;
     pthread_barrier_wait(&a->race->start);
-    long rc = syscall(SYS_futex, a->race->words, Private_wait_bits, 0, &limit, NULL, a->bit);
+    long rc = syscall(SYS_futex, a->race->words, Private_wait_bits, 0, &a->race->limit, NULL, a->bit);
     require(rc == 0, "requeued futex wake");
     return NULL;
 }
@@ -749,24 +747,44 @@ static void check_requeue(pthread_attr_t *attr)
         // 隣接する番地と、同じバケットに入り得る離れた番地の両方を使う。
         int *to = race.words + (round % 2 ? 1 : 64);
         pthread_t threads[2];
+        clock_gettime(CLOCK_MONOTONIC, &race.limit);
+        race.limit.tv_sec += 3;
         struct futex_arg args[2] = {{&race, 1}, {&race, 2}};
         for (int i = 0; i < 2; ++i)
             require(!pthread_create(&threads[i], attr, wait_requeued, &args[i]), "futex waiter");
         pthread_barrier_wait(&race.start);
         require(syscall(SYS_futex, race.words, Private_move, 0, 2, to, 1) == -1 && errno == EAGAIN,
                 "futex compare");
-        for (int moved = 0; moved < 2;) {
-            long rc = syscall(SYS_futex, race.words, Private_move, 0, 2, to, 0);
-            require(rc >= 0 && rc <= 2 - moved, "futex requeue");
-            moved += rc;
-            if (!rc) sched_yield();
-        }
-        require(syscall(SYS_futex, race.words, Private_wake_bits, 2, NULL, NULL, 3) == 0, "old queue empty");
+        // Linux は待機中に意図せず起床すると、元のアドレスで WAIT を
+        // やり直すことがある。移動数の累計では個々の待機者を識別できない。
+        // まず延べ2件を移し、以後も元のキューに戻った待機者を移動する。
+        int transfers = 0;
         for (int i = 0; i < 2; ++i) {
-            require(syscall(SYS_futex, to, Private_wake_bits, 2, NULL, NULL, args[i].bit) == 1,
-                    "bitset selects one waiter");
+            for (;;) {
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                require(now.tv_sec < race.limit.tv_sec ||
+                        (now.tv_sec == race.limit.tv_sec && now.tv_nsec < race.limit.tv_nsec),
+                        "requeue wake deadline");
+                long moved = syscall(SYS_futex, race.words, Private_move, 0, 2, to, 0);
+                require(moved >= 0 && moved <= 2 - i, "futex requeue");
+                transfers += moved;
+                if (transfers < 2) {
+                    sched_yield();
+                    continue;
+                }
+                require(syscall(SYS_futex, to, Private_wake_bits, 2, NULL, NULL, 4) == 0,
+                        "unmatched bitset leaves waiters queued");
+                long woke = syscall(SYS_futex, to, Private_wake_bits, 2, NULL, NULL, args[i].bit);
+                require(woke == 0 || woke == 1, "bitset selects one waiter");
+                if (woke)
+                    break;
+                sched_yield();
+            }
             require(!pthread_join(threads[i], NULL), "requeue join");
         }
+        require(syscall(SYS_futex, race.words, Private_wake_bits, 2, NULL, NULL, 3) == 0,
+                "old queue empty");
     }
     pthread_barrier_destroy(&race.start);
     pthread_t timed;

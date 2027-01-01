@@ -87,7 +87,7 @@ void epoll_notify(std::shared_ptr<Epoll_watch> const &watch, uint32_t events)
     if (file->object->socket)
         events >>= 16 * file->object->socket_side;
     unsigned interested = events & ((watch->events & 0xffff) | Always);
-    if (interested && (readiness_events(*file) & interested))
+    if (interested && (readiness_events(*file) & (interested | Ready_retry)))
         epoll_queue(watch);
 }
 
@@ -123,15 +123,16 @@ long epoll_move_source(File_description &file, Readiness_source &source)
 
 unsigned epoll_events(Epoll_set const &epoll, std::shared_ptr<File_ops> &busy)
 {
+    bool retry = false;
     for (auto const &watch : epoll.ready)
         if (watch->active && watch->armed)
             if (auto file = watch->file.lock()) {
                 unsigned events = poll_readiness(*file, busy);
                 if (busy) return 0;
-                if (events & (watch->events | Always))
-                    return 1;
+                if (events & Ready_retry) retry = true;
+                if (events & (watch->events | Always)) return 1;
             }
-    return 0;
+    return retry ? Ready_retry : 0;
 }
 
 long create_epoll(Thread_state &thread, Registers const &r)
@@ -249,6 +250,7 @@ static long wait_epoll_events(Thread_state &thread, Registers const &r)
         std::vector<std::shared_ptr<Epoll_watch>> delivered;
         std::vector<Epoll_event> output;
         bool rescan = false;
+        std::vector<std::shared_ptr<Epoll_watch>> retry;
         while (!epoll->ready.empty() && output.size() < size_t(maxevents)) {
             auto watch = epoll->ready.front();
             epoll->ready.pop_front();
@@ -270,6 +272,11 @@ static long wait_epoll_events(Thread_state &thread, Registers const &r)
                 events = ops->events();
             } else
                 events = readiness_events(*file);
+            if (events & Ready_retry) {
+                retry.push_back(watch);
+                wake = std::min(wake, now_ns(CLOCK_MONOTONIC) + 1000000);
+                continue;
+            }
             events &= watch->events | Always;
             if (!events)
                 continue;
@@ -279,6 +286,7 @@ static long wait_epoll_events(Thread_state &thread, Registers const &r)
             output.push_back({events, watch->data});
             delivered.push_back(watch);
         }
+        for (auto const &watch : retry) epoll->queue(watch);
         if (!output.empty()) {
             files.reset();
             bool copied = Guest_access(space).copy_out(r.rsi, output.data(), output.size() * sizeof(Epoll_event));

@@ -25,19 +25,19 @@ long with_guest_memory(Address_space &space, Operation operation)
 void register_thread(Thread_state &thread);
 void publish_file_faults(Thread_state &thread);
 
-uint32_t allocate_tid(Process_state &process, long *error, bool same_group = false);
-long ensure_family(Process_state &process);
+long allocate_id(Process_state &process, Id_kind kind);
+void retire_process_id(uint32_t id);
+long ensure_process_index(Process_state &process);
 uint32_t native_pid();
 L4::Cap<L4::Thread> child_receiver();
-void register_child(std::shared_ptr<Process_state> const &process,
-                    std::shared_ptr<Child_task> const &child);
+void register_child(std::shared_ptr<Child_task> const &child);
 void unregister_child(std::shared_ptr<Child_task> const &child);
 uint32_t parent_pid(Process_state const &process);
 bool retiring_fork_task(Process_state const &process);
 void process_exited(Thread_state &thread);
 void release_vfork(Process_state &process);
 void drain_native_children();
-void child_exited(Process_state &parent, Child_task &child, int status, int signal = 0);
+Child_task const *find_child(Process_state const &parent, uint32_t pid);
 long clone_shared(Thread_state &thread, Registers const &registers);
 void retire_exec_peers(Thread_state &thread);
 void exit_thread(Thread_state &thread, int status, bool group);

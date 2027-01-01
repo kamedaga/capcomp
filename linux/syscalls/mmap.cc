@@ -224,7 +224,7 @@ long map_memory(Thread_state &thread, Registers const &r)
                 return -EOPNOTSUPP;
             if ((flags & PF_W) && (!memfd || !memfd_writable(*file.shared_backing)))
                 return memfd ? -EPERM : -EACCES;
-            result = memfd ? file.shared_backing->shared_futex->prepare(Memfd_waiters) : shared_rom_backing(file, space.memory);
+            result = memfd ? file.shared_backing->shared_futex->prepare() : shared_rom_backing(file, space.memory);
             if (result < 0)
                 return linux_error(result);
             shared_backing = file.shared_backing;
@@ -281,7 +281,7 @@ long map_memory(Thread_state &thread, Registers const &r)
     // 確保・初期化・命令走査が終わるまで他スレッドから参照できない。
     bool parallel = space.execution_threads > 1 && !shared && (anonymous || immutable_source);
     bool file_cow = immutable_source
-        && backing->try_file_cow(space.memory, immutable_source->dataspace, r.r9, copied, parallel);
+        && backing->try_file_cow(space.memory, immutable_source->dataspace.get(), r.r9, copied, parallel);
     if (!file_cow && (shared || !anonymous || flags))
         result = backing->create(physical, space.memory, source, copied,
                                  shared ? nullptr : &space.memory_pool, &reused, parallel);
@@ -303,6 +303,7 @@ long map_memory(Thread_state &thread, Registers const &r)
         backing->externally_shared = true;
         backing->shared_futex = std::make_shared<Shared_futex>();
         result = backing->shared_futex->page.allocate(Page_size, space.memory);
+        if (result >= 0) backing->shared_futex->owner_id = backing->shared_futex->allocate_owner();
     }
     // 専用の1ページは分割されず、forkまでは実体を取り消す所有者もいない。
     bool allocated = result >= 0;

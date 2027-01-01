@@ -1,3 +1,4 @@
+#include "resources.h"
 #include "task.h"
 #include "syscalls/lifecycle.h"
 #include "syscalls/control.h"
@@ -45,58 +46,44 @@ bool same_object(L4::Cap<void> first, L4::Cap<void> second)
     return l4_error(task->cap_equal(a.get(), b.get())) > 0;
 }
 
-Local_dataspace::~Local_dataspace() { detach(); }
-
-bool Process_family::task_dead(uint32_t pid) const
+Position_lock::Position_lock(File_description &file, Thread_state *thread)
+: local(file.position_mutex, std::defer_lock)
 {
-    auto bits = reinterpret_cast<uint32_t const *>(ids.data + Page_size);
-    return __atomic_load_n(bits + pid / 32, __ATOMIC_ACQUIRE) & (uint32_t(1) << (pid % 32));
+    for (;;) {
+        // ローカルな immutable readv は Files を外した状態で呼び出す。
+        bool locked = thread ? local.try_lock() : (local.lock(), true);
+        if (locked) {
+            if (!file.shared_offset || shared.acquire(file.shared_offset->value().locked, 1)) {
+                acquired = true;
+                return;
+            }
+            local.unlock();
+        }
+        if (!thread || thread->process->group_exiting || signal_ready(*thread)) return;
+        wait_for_object_retry();
+    }
 }
 
-void Process_family::mark_task_dead(uint32_t pid)
+void Task_resources::track_pipe(std::shared_ptr<Shared_pipe> const &pipe, uint64_t token)
 {
-    auto bits = reinterpret_cast<uint32_t *>(ids.data + Page_size);
-    __atomic_fetch_or(bits + pid / 32, uint32_t(1) << (pid % 32), __ATOMIC_RELEASE);
-    __atomic_add_fetch(&control().death_generation, 1, __ATOMIC_RELEASE);
-    notify_state_change();
+    // SCM_RIGHTS で後から届くものも含め、close 済みの参照を蓄積しない。
+    pipes.erase(std::remove_if(pipes.begin(), pipes.end(), [](auto const &end) {
+        return !end.pipe->active(end.token);
+    }), pipes.end());
+    pipes.push_back({pipe, token});
 }
 
-long Local_dataspace::attach(size_t bytes, L4Re::Rm::Flags flags, size_t offset)
+void Task_resources::retire()
 {
-    size = bytes;
-    long result = L4Re::Env::env()->rm()->attach(&data, size,
-        flags | L4Re::Rm::F::Search_addr | L4Re::Rm::F::No_eager_map,
-        L4::Ipc::make_cap(cap.get(), flags & L4Re::Rm::F::W ? L4_CAP_FPAGE_RW : L4_CAP_FPAGE_R), offset);
-    if (result < 0)
-        return result;
-    return cap->map_region(offset, L4Re::Dataspace::Flags(flags.raw & L4Re::Rm::F::RWX),
-                          reinterpret_cast<uintptr_t>(data), reinterpret_cast<uintptr_t>(data) + size);
-}
-
-long Local_dataspace::allocate(size_t bytes, L4::Cap<L4Re::Mem_alloc> allocator)
-{
-    if (!cap.is_valid())
-        return -ENOMEM;
-    long result = allocator->alloc(bytes, cap.get());
-    if (result < 0)
-        return result;
-    result = cap->allocate(0, bytes);
-    if (result < 0)
-        return result;
-    result = attach(bytes, L4Re::Rm::F::RW);
-    if (result >= 0)
-        std::memset(data, 0, bytes);
-    return result;
-}
-
-long Local_dataspace::detach()
-{
-    if (!data)
-        return 0;
-    long result = L4Re::Env::env()->rm()->detach(data, nullptr);
-    if (result >= 0)
-        data = nullptr;
-    return result;
+    for (auto const &end : pipes) end.pipe->release(end.token);
+    for (auto const &entry : sockets) {
+        if (!entry.socket->retire(entry.owner))
+            defer_object_work([entry] { return entry.socket->retire(entry.owner); });
+    }
+    for (auto const &entry : futexes) {
+        if (!entry.futex->retire(entry.owner))
+            defer_object_work([entry] { return entry.futex->retire(entry.owner); });
+    }
 }
 
 Native_task::~Native_task()
@@ -104,26 +91,20 @@ Native_task::~Native_task()
     // 途中で失敗した起動もここを通る。供給元の回収前に子を停止する。
     thread.reset();
     task.reset();
-    provider.reset();
-    family->mark_task_dead(pid);
-    notify_socket_task_dead(family.get(), pid);
-    for (auto const &file : inherited_files)
-        if (file.object && file.object->pipe)
-            file.object->pipe->readiness.notify();
+    rm.reset();
+    storage.clear();
+    resources->retire();
 }
 
 void Child_task::stop()
 {
     if (!native) return;
-    auto family = native->family;
+    auto index = native->process_index;
     native.reset();
-    if (!ready) {
-        // fork が PID を返していないので wait の対象に残さない。
-        Family_lock lock(*family);
-        if (auto record = find_record(lock.get(), pid)) {
-            record->state = Process_record::Exited;
-            record->reaped = 1;
-        }
+    index->release_id(pid);
+    if (!ready()) {
+        if (auto owner = parent.lock()) cancel_signals(*owner, pid);
+        retire_process_id(pid);
     }
 }
 
@@ -135,11 +116,18 @@ long Native_task::map_cap(L4::Cap<void> source, l4_cap_idx_t destination, L4_cap
                             L4::Cap<void>(destination).snd_base()));
 }
 
-long Native_task::add_cap(L4::Cap<void> source, L4_cap_fpage_rights rights, l4_cap_idx_t *destination)
+long Native_task::add_cap(L4::Cap<void> source, L4_cap_fpage_rights rights, l4_cap_idx_t *destination,
+                          Transfer transfer)
 {
-    *destination = next_cap;
-    next_cap += L4_CAP_OFFSET;
-    return map_cap(source, *destination, rights);
+    auto target = L4::Cap<void>(next_cap).snd_base(transfer == Grant ? L4_MAP_ITEM_GRANT : L4_MAP_ITEM_MAP);
+    if (transfer == Gate_server)
+        target |= L4_FPAGE_C_IPCGATE_SVR;
+    long result = l4_error(task->map(L4Re::Env::env()->task(), source.fpage(rights), target));
+    if (result >= 0) {
+        *destination = next_cap;
+        next_cap += L4_CAP_OFFSET;
+    }
+    return result;
 }
 
 long Native_task::add_named(char const *name, L4::Cap<void> source, L4_cap_fpage_rights rights)
@@ -160,7 +148,6 @@ long Native_task::create(L4::Cap<L4Re::Mem_alloc> memory, L4::Cap<L4::Thread> re
     parent = L4Re::Util::make_unique_del_cap<L4::Ipc_gate>();
     if (!task.is_valid() || !thread.is_valid() || !rm.is_valid() || !parent.is_valid())
         return -ENOMEM;
-    auto env = L4Re::Env::env();
     // RMの匿名ページも子の資源枠に課金する。親のstartup allocatorに逃がさない。
     long result = l4_error(L4::cap_cast<L4::Factory>(memory)->create(rm.get()));
     if (result < 0)
@@ -169,7 +156,7 @@ long Native_task::create(L4::Cap<L4Re::Mem_alloc> memory, L4::Cap<L4::Thread> re
         result = provider->create(pid, task.get(), setup);
     } else {
         l4_fpage_t utcbs = l4_fpage(Native_utcb, L4_PAGESHIFT, 0);
-        result = l4_error(env->factory()->create_task(task.get(), &utcbs));
+        result = l4_error(resource_caps().kernel->create_task(task.get(), &utcbs));
     }
     if (result < 0)
         return result;
@@ -177,10 +164,13 @@ long Native_task::create(L4::Cap<L4Re::Mem_alloc> memory, L4::Cap<L4::Thread> re
     named_caps = std::move(setup.installed);
     for (auto const &cap : named_caps)
         next_cap = std::max(next_cap, cap.cap + L4_CAP_OFFSET);
-    result = l4_error(env->factory()->create(thread.get()));
+    result = l4_error(resource_caps().kernel->create(thread.get()));
     if (result < 0)
         return result;
-    return l4_error(env->factory()->create_gate(parent.get(), receiver, uintptr_t(pid) << 2));
+    result = l4_error(resource_caps().kernel->create_gate(parent.get(), receiver, uintptr_t(pid) << 2));
+    if (result < 0) return result;
+
+    return process_index->grant_reader(*this, receiver);
 }
 
 namespace {
@@ -192,8 +182,7 @@ long load_native_image(Native_task &child, L4::Cap<L4Re::Mem_alloc> memory,
     auto native_elf = env->get_cap<L4Re::Dataspace>("capcomp_binary");
     if (!native_elf.is_valid())
         return -EACCES;
-    long result = l4_error(env->task()->map(env->task(), native_elf.fpage(L4_CAP_FPAGE_R),
-                                          binary.cap.get().snd_base()));
+    long result = binary.copy_cap(native_elf, L4_CAP_FPAGE_R);
     if (result < 0)
         return result;
     L4Re::Dataspace::Stats stats{};
@@ -264,7 +253,7 @@ long map_native_environment(Native_task &child, L4::Cap<L4Re::Mem_alloc> memory,
     long result = child.map_cap(child.parent.get(), Parent_slot, L4_CAP_FPAGE_R);
     if (result < 0)
         return result;
-    for (auto mapping : {std::pair<L4::Cap<void>, l4_cap_idx_t>{env->factory(), Factory_slot},
+    for (auto mapping : {std::pair<L4::Cap<void>, l4_cap_idx_t>{resource_caps().kernel, Factory_slot},
                          {env->scheduler(), Scheduler_slot}, {memory, Memory_slot}, {env->log(), Log_slot}}) {
         if (mapping.second == Memory_slot &&
             std::any_of(child.named_caps.begin(), child.named_caps.end(),

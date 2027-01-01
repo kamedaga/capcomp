@@ -1,3 +1,4 @@
+#include "../resources.h"
 #include "netlink.h"
 #include "evdev.h"
 #include "timerfd.h"
@@ -16,7 +17,7 @@ namespace Capcomp {
 namespace {
 // slotはbind中に他Taskがtriggerしないよう予約状態と有効状態を区別する。
 constexpr uint32_t Reserved = 1, Armed = 2;
-constexpr size_t No_slot = Readiness_observers;
+constexpr size_t No_slot = SIZE_MAX;
 struct Registration {
     uint64_t label;
     Readiness_source *source;
@@ -85,22 +86,34 @@ long Readiness_source::bind()
     if (!shared)
         return -EINVAL;
     // IRQは一つの受信threadにbindできる。共有実体内の空きslotを一つだけ取る。
-    for (size_t i = 0; i < irqs.size(); ++i) {
+    for (uint32_t i = 0; i < UINT32_MAX; ++i) {
+        if (i && (result = observers.ensure(directory(), i, true)) < 0) return result;
+        auto &entry = observer(i);
         uint32_t free = 0;
-        if (!__atomic_compare_exchange_n(&shared->observers[i], &free, Reserved, false,
+        if (!__atomic_compare_exchange_n(&entry.state, &free, Reserved, false,
                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
             continue;
-        __atomic_store_n(&shared->pending[i], 0, __ATOMIC_RELEASE);
-        result = bind_irq(irqs[i].get());
+        __atomic_store_n(&entry.pending, 0, __ATOMIC_RELEASE);
+        result = ensure(i, true);
+        if (result >= 0) result = bind_irq(irqs[i].get());
         if (result < 0) {
-            __atomic_store_n(&shared->observers[i], 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&entry.state, 0, __ATOMIC_RELEASE);
             return result;
         }
         slot = i;
-        __atomic_store_n(&shared->observers[i], Armed, __ATOMIC_RELEASE);
+        __atomic_store_n(&entry.state, Armed, __ATOMIC_RELEASE);
+        auto extent = __atomic_load_n(&shared->extent, __ATOMIC_ACQUIRE);
+        while (extent <= i && !__atomic_compare_exchange_n(&shared->extent, &extent, i + 1,
+                                                            false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
         return 0;
     }
     return -ENOSPC;
+}
+
+long Readiness_source::ensure(size_t i, bool create)
+{
+    if (irqs.size() <= i) irqs.resize(i + 1);
+    return notification_cap(directory(), i, create, irqs[i]);
 }
 
 long Readiness_source::bind_irq(L4::Cap<L4::Irq> irq)
@@ -123,7 +136,7 @@ void Readiness_source::unbind()
     if (!bound.is_valid())
         return;
     if (slot != No_slot)
-        __atomic_store_n(&shared->observers[slot], Reserved, __ATOMIC_RELEASE);
+        __atomic_store_n(&observer(slot).state, Reserved, __ATOMIC_RELEASE);
     long result = l4_error(bound->detach());
     bound = L4::Cap<L4::Irq>();
     // 古いlabelのIRQが既に配送中でも、次の監視先として扱わない。
@@ -131,7 +144,7 @@ void Readiness_source::unbind()
         return entry.label == label;
     }), registrations.end());
     if (result >= 0 && slot != No_slot)
-        __atomic_store_n(&shared->observers[slot], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&observer(slot).state, 0, __ATOMIC_RELEASE);
     slot = No_slot;
     label = 0;
 }
@@ -139,19 +152,7 @@ void Readiness_source::unbind()
 long Readiness_source::prepare()
 {
     if (!published()) {
-        Readiness_caps created;
-        auto factory = L4Re::Env::env()->factory();
-        if (!factory.is_valid())
-            return -L4_EACCESS;
-        for (auto &irq : created) {
-            irq = L4Re::Util::make_unique_cap<L4::Irq>();
-            if (!irq.is_valid())
-                return -L4_ENOMEM;
-            long result = l4_error(factory->create(irq.get()));
-            if (result < 0)
-                return result;
-        }
-        irqs = std::move(created);
+        if (long error = create_directory(names)) return error;
         observed.store(true, std::memory_order_release);
     }
     if (watches.empty() && !waiters)
@@ -159,10 +160,10 @@ long Readiness_source::prepare()
     return bind();
 }
 
-void Readiness_source::restore(Readiness_state &state, Readiness_caps received)
+void Readiness_source::restore(Readiness_state &state, Shared_directory received)
 {
     shared = &state;
-    irqs = std::move(received);
+    names = std::move(received);
     observed.store(true, std::memory_order_release);
 }
 
@@ -240,20 +241,24 @@ void Readiness_source::notify(uint32_t events)
     if (!observed.load(std::memory_order_acquire)) return;
     Files_guard files;
     queue_local(events);
-    if (published())
-        for (size_t i = 0; i < irqs.size(); ++i)
-            if (i != slot && __atomic_load_n(&shared->observers[i], __ATOMIC_ACQUIRE) == Armed) {
-                // IRQが合流しても、read/writeとsocketの端点を識別する情報は残す。
-                __atomic_fetch_or(&shared->pending[i], events, __ATOMIC_RELEASE);
-                irqs[i]->trigger();
-            }
+    if (published()) {
+        auto extent = __atomic_load_n(&shared->extent, __ATOMIC_ACQUIRE);
+        for (size_t i = 0; i < extent; ++i) {
+            if (i == slot) continue;
+            if (i && observers.ensure(directory(), i, false) < 0) break;
+            auto &entry = observer(i);
+            if (__atomic_load_n(&entry.state, __ATOMIC_ACQUIRE) != Armed) continue;
+            __atomic_fetch_or(&entry.pending, events, __ATOMIC_RELEASE);
+            if (!ensure(i, false)) irqs[i]->trigger();
+        }
+    }
     if (!watches.empty() || waiters != pollers.size())
         notify_state_change();
 }
 
 void Readiness_source::received()
 {
-    auto pending = device.is_valid() ? device_pending : &shared->pending[slot];
+    auto pending = device.is_valid() ? device_pending : &observer(slot).pending;
     uint32_t events = pending ? __atomic_exchange_n(pending, 0, __ATOMIC_ACQ_REL) : Ready_read;
     queue_local(events);
     bound->unmask();
@@ -322,23 +327,12 @@ long export_readiness(Readiness_source &source, Native_task &child, l4_cap_idx_t
     long result = source.prepare();
     if (result < 0)
         return result;
-    for (size_t i = 0; i < Readiness_observers; ++i) {
-        l4_cap_idx_t slot;
-        result = child.add_cap(source.capabilities()[i].get(), L4_CAP_FPAGE_RS, &slot);
-        if (result < 0)
-            return result;
-        if (!i)
-            first = slot;
-    }
-    return 0;
+    return child.add_cap(source.directory(), L4_CAP_FPAGE_RWS, &first);
 }
 
-Readiness_caps import_readiness(l4_cap_idx_t first)
+Shared_directory import_readiness(l4_cap_idx_t first)
 {
-    Readiness_caps irqs;
-    for (size_t i = 0; i < irqs.size(); ++i)
-        irqs[i] = L4Re::Util::Unique_cap<L4::Irq>(L4::Cap<L4::Irq>(first + i * L4_CAP_OFFSET));
-    return irqs;
+    return import_slot<L4Re::Namespace>(first);
 }
 
 void finish_readiness_receiver()

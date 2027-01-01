@@ -1,3 +1,4 @@
+#include "resources.h"
 #include "../include/capcomp.h"
 #include "syscalls/socket_namespace.h"
 #include "guest.h"
@@ -128,7 +129,7 @@ void initialize_guest(Thread_state &thread, Options const &options)
     process.filesystem->root->immutable = options.immutable_files;
     if (options.file_cache_bytes)
         process.filesystem->root->cache_bytes = options.file_cache_bytes;
-    space.memory = L4Re::Env::env()->get_cap<L4Re::Mem_alloc>("linux_memory");
+    space.memory = resource_caps().guest;
     lock_state();
     initialize_terminal(thread);
     unlock_state();
@@ -138,9 +139,9 @@ void initialize_guest(Thread_state &thread, Options const &options)
     if (options.audit) {
         describe_initial_capabilities();
         // 型が既知のruntime ABIだけを渡す。不明な名前付きcapへallocatorのIPCを送らない。
-        describe_memory_allocators({{"mem_alloc", L4Re::Env::env()->mem_alloc()},
+        describe_memory_allocators({{"mem_alloc", resource_caps().startup},
                                     {"linux_memory", space.memory},
-                                    {"linux_process", L4Re::Env::env()->get_cap<L4Re::Mem_alloc>("linux_process")}});
+                                    {"linux_process", resource_caps().process}});
     }
     auto description = std::make_shared<File_description>();
     description->object = output;
@@ -160,9 +161,8 @@ void initialize_guest(Thread_state &thread, Options const &options)
     }
 }
 
-void report_exit(Process_state const &process)
+void report_exit(Process_state const &process, long status)
 {
-    long status = process.exit_status;
     auto const &counters = process.retired_counters;
 #ifdef CAPCOMP_VM_PROFILE
     auto const &vm = process.address_space->vm_profile;
@@ -240,7 +240,8 @@ extern "C" int capcomp_main(int argc, char **argv)
         thread.suspend = {true, true, false};
     if (verbose_startup)
         std::printf("[linux-comp] Phase 1: Guest ready, output=%s\n",
-                    process.files->get(1)->object->console.is_valid() ? "available" : "unavailable");
+                    (process.files->get(1)->object->terminal || process.files->get(1)->object->console.is_valid())
+                        ? "available" : "unavailable");
     auto module = argv[options.guest_index];
     // ROM内のモジュール名と、Linuxから見える実行ファイル名は独立に指定できる。
     if (options.guest_path)
@@ -281,9 +282,12 @@ extern "C" int capcomp_main(int argc, char **argv)
     if (thread.next_image)
         run_exec_images(thread);
     finish_runtime();
-    report_exit(process);
+    // The top-level launcher receives a single exit code. Child waitpid
+    // uses the separate signal field in the process lifecycle protocol.
+    int status = process.termination_signal ? 128 + process.termination_signal : process.exit_status;
+    report_exit(process, status);
     // ゲストは自身のtaskを壊せる。正常復帰は互換性の確認であり、隔離の証明ではない。
-    return process.exit_status;
+    return status;
 }
 
 extern "C" {

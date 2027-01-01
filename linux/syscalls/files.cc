@@ -22,7 +22,6 @@
 #include "terminal.h"
 #include <l4/sys/vcon.h>
 #include <l4/re/env>
-#include <l4/re/util/cap_alloc>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -54,7 +53,7 @@ long check_output(Thread_state const &thread, uint32_t fd)
     auto description = thread.files->get(fd);
     if (!description)
         return -EBADF;
-    return description->object->console.is_valid() ? 0 : -EACCES;
+    return description->object->terminal || description->object->console.is_valid() ? 0 : -EACCES;
 }
 
 long read_at(Thread_state &thread, File_description const &description, uint64_t buffer,
@@ -229,6 +228,11 @@ long path_stat(Thread_state &thread, uint64_t address, Linux_stat &stat, bool no
             }
             name = target.substr(1);
         }
+    }
+    if (name == "dev/tty" && thread.process->process_index && thread.process->process_index->events().terminal()) {
+        stat.mode = 0020666;
+        stat.rdevice = stat.inode = 5 << 8;
+        return 0;
     }
     if (long status = module_stat(thread, name, stat, nofollow)) return status < 0 ? status : 0;
     if (auto driver = device_driver(name)) {
@@ -432,12 +436,8 @@ bool File_namespace::clear_cache()
 
 File_object::~File_object()
 {
-    if (owns_console && console.is_valid())
-        L4Re::Util::cap_alloc.free(console, L4Re::This_task, L4_FP_ALL_SPACES);
     if (data)
         L4Re::Env::env()->rm()->detach(data, nullptr);
-    if (dataspace.is_valid())
-        L4Re::Util::cap_alloc.free(dataspace, L4Re::This_task, L4_FP_ALL_SPACES);
 }
 
 long read_link(Thread_state &thread, Registers const &r)
@@ -582,10 +582,11 @@ long change_named_path(Thread_state &thread, Registers const &r, std::string con
 
 long read_directory(Thread_state &thread, Registers const &r)
 {
-    auto file = thread.files->get(uint32_t(r.rdi));
+    auto file = thread.files->share(uint32_t(r.rdi));
     if (!file || file->object->kind != File_object::Kind::Directory)
         return file ? -ENOTDIR : -EBADF;
-    Position_lock lock(*file);
+    Position_lock lock(*file, &thread);
+    if (!lock) return -EINTR;
     auto const &names = file->object->directory_entries;
     struct Entry {
         uint64_t inode, next;
@@ -701,9 +702,8 @@ long open_path(Thread_state &thread, Registers const &r, std::string name, uint3
         auto &entries = desc->object->directory_entries;
         if (interfaces) entries.emplace_back("lo/");
         else if (name == "proc/self/fd") {
-            for (unsigned i = 0; i < files.entries().size(); ++i)
-                if (files.get(i))
-                    entries.push_back(std::to_string(i));
+            for (unsigned i = files.next_open(); i < Nr_open; i = files.next_open(i + 1))
+                entries.push_back(std::to_string(i));
         } else {
             for (auto t : thread.process->threads)
                 if (!t->exited()) entries.push_back(std::to_string(t->tid));
@@ -761,7 +761,7 @@ long open_path(Thread_state &thread, Registers const &r, std::string name, uint3
     if (temporary || ram)
         allowed |= Linux_access_mode | O_CREAT | O_EXCL | O_TRUNC | O_APPEND;
     if (terminal)
-        allowed |= Linux_access_mode;
+        allowed |= Linux_access_mode | O_NOCTTY | O_CREAT | O_TRUNC | O_APPEND;
     if (r.rdx & ~allowed)
         return -EOPNOTSUPP;
     int index = files.find_free_fd();
@@ -775,13 +775,13 @@ long open_path(Thread_state &thread, Registers const &r, std::string name, uint3
         file->kind = File_object::Kind::Random;
         result = 0;
     } else if (terminal) {
-        auto tty = L4Re::Env::env()->get_cap<L4::Vcon>("linux_tty");
-        if (!tty.is_valid() || !thread.process->family)
-            return -EACCES;
+        Process_guard guard;
+        if (!thread.process->process_index) return -ENXIO;
+        long error = job_call(*thread.process, {Job_op::Open});
+        if (error < 0) return error;
         file = std::make_shared<File_object>();
         file->kind = File_object::Kind::Input;
         file->terminal = true;
-        file->console = tty;
         result = 0;
     } else if (ram) {
         result = ram_open(thread, name, r.rdx, r.r10 & 0777, file);
@@ -836,7 +836,7 @@ namespace {
 long load_file(File_namespace &root, std::string const &name, std::shared_ptr<File_object> &output)
 {
     auto file = std::make_shared<File_object>();
-    file->dataspace = L4Re::Util::cap_alloc.alloc<L4Re::Dataspace>();
+    file->dataspace = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
     if (!file->dataspace.is_valid())
         return -ENOMEM;
     // interpreterとopenは同じ公開rootを使う。起動用ROMへのフォールバックは設けない。
@@ -853,7 +853,7 @@ long load_file(File_namespace &root, std::string const &name, std::shared_ptr<Fi
     if (known_missing) {
         result = -L4_ENOENT;
     } else {
-        result = root.capability->query(name.c_str(), file->dataspace, 0);
+        result = root.capability->query(name.c_str(), file->dataspace.get(), 0);
         if (root.immutable && result == -L4_ENOENT) {
             pthread_mutex_lock(&miss_lock);
             if (missing_direct.size() < 4096)
@@ -872,7 +872,7 @@ long load_file(File_namespace &root, std::string const &name, std::shared_ptr<Fi
     if (direct || !file->size) {
         L4Re::Dataspace::Stats stats{};
         result = file->dataspace->info(&stats);
-        if (result < 0 && l4_error(L4::Cap<L4::Meta>(file->dataspace.cap())->supports(L4Re::Namespace::Protocol)) > 0)
+        if (result < 0 && l4_error(L4::Cap<L4::Meta>(file->dataspace.get().cap())->supports(L4Re::Namespace::Protocol)) > 0)
             return -EISDIR;
         if (result < 0 || stats.size > Max_file_bytes)
             return result < 0 ? -EIO : -EFBIG;
@@ -886,7 +886,7 @@ long load_file(File_namespace &root, std::string const &name, std::shared_ptr<Fi
         size_t mapped = (file->size + Page_size - 1) & ~(Page_size - 1);
         result = L4Re::Env::env()->rm()->attach(&file->data, mapped,
             L4Re::Rm::F::Search_addr | L4Re::Rm::F::R | L4Re::Rm::F::No_eager_map,
-            L4::Ipc::make_cap(file->dataspace, L4_CAP_FPAGE_R), 0, file_alignment(file->size));
+            L4::Ipc::make_cap(file->dataspace.get(), L4_CAP_FPAGE_R), 0, file_alignment(file->size));
         if (result < 0)
             return -ENOMEM;
         // 不変ファイルはopen時に先頭だけ読取りを確認し、残りは実際の参照時に供給する。
@@ -1068,13 +1068,14 @@ long read_file(Thread_state &thread, Registers const &r)
             return transfer_socket(thread, *description, &vector, 1, r.rdx, false);
         if (description->object->pipe)
             return transfer_pipe(thread, *description, &vector, 1, r.rdx, false);
-        return transfer_temporary(*description, &vector, 1, r.rdx, false);
+        return transfer_temporary(thread, *description, &vector, 1, r.rdx, false);
     }
     if (description && description->object->kind == File_object::Kind::Input)
         return read_console(thread, *description, r);
     if (description->object->kind != File_object::Kind::Regular || (description->flags & Linux_o_path))
         return -EBADF;
-    Position_lock lock(*description);
+    Position_lock lock(*description, &thread);
+    if (!lock) return -EINTR;
     long result = read_at(thread, *description, r.rsi, r.rdx, description->position());
     if (result > 0) description->position() += result;
     return result;
@@ -1084,7 +1085,7 @@ long pread_file(Thread_state &thread, Registers const &r)
 {
     if (r.r10 > uint64_t(INT64_MAX))
         return -EINVAL;
-    auto description = thread.files->get(r.rdi);
+    auto description = thread.files->share(uint32_t(r.rdi));
     if (description && (description->object->pipe || description->object->kind == File_object::Kind::Socket
                         || description->object->eventfd))
         return -ESPIPE;
@@ -1102,7 +1103,7 @@ long pread_file(Thread_state &thread, Registers const &r)
             return -EFAULT;
         Io_vector vector{r.rsi, r.rdx};
         size_t offset = r.r10;
-        return transfer_temporary(*description, &vector, 1, r.rdx, false, &offset);
+        return transfer_temporary(thread, *description, &vector, 1, r.rdx, false, &offset);
     }
     auto file = find_file(thread, r.rdi);
     if (!file)
@@ -1117,22 +1118,23 @@ long pread_file(Thread_state &thread, Registers const &r)
 long seek_file(Thread_state &thread, Registers const &r)
 {
     uint32_t fd = r.rdi;
-    auto description = thread.files->get(fd);
+    auto description = thread.files->share(fd);
     if (description && description->object->eventfd)
         return 0;
     if (description && (description->object->pipe || description->object->kind == File_object::Kind::Socket))
         return -ESPIPE;
     if (description && description->object->temporary)
-        return seek_temporary(*description, r.rsi, r.rdx);
+        return seek_temporary(thread, *description, r.rsi, r.rdx);
     if (description && description->object->kind != File_object::Kind::Regular
         && description->object->kind != File_object::Kind::Memfd) {
         long result = check_output(thread, fd);
         return result < 0 ? result : -ESPIPE;
     }
-    auto file = description && description->object->kind == File_object::Kind::Memfd ? description : find_file(thread, r.rdi);
-    if (!file)
+    auto file = description;
+    if (!file || (file->object->kind == File_object::Kind::Regular && (file->flags & Linux_o_path)))
         return -EBADF;
-    Position_lock lock(*file);
+    Position_lock lock(*file, &thread);
+    if (!lock) return -EINTR;
     uint64_t base;
     switch (static_cast<uint32_t>(r.rdx)) {
     case SEEK_SET:
@@ -1211,6 +1213,11 @@ static long fd_stat(Thread_state &thread, uint32_t fd, Linux_stat &stat)
         long result = check_output(thread, fd);
         if (result < 0)
             return result;
+        if (description->object->terminal) {
+            stat.mode = 0020666;
+            stat.rdevice = stat.inode = Console_device;
+            return 0;
+        }
         // Vconはseekできない出力デバイスとして公開し、通常ファイルと区別する。
         stat.mode = 0020000 | (description->object->kind == File_object::Kind::Input ? 0444 : 0222);
         stat.inode = 1;
@@ -1404,7 +1411,7 @@ long read_vector(Thread_state &thread, Registers const &r)
     if (description->object->pipe)
         return transfer_pipe(thread, *description, vectors.data(), r.rdx, total, false);
     if (description->object->temporary)
-        return transfer_temporary(*description, vectors.data(), r.rdx, total, false);
+        return transfer_temporary(thread, *description, vectors.data(), r.rdx, total, false);
     if (description->object->kind == File_object::Kind::Input) {
         for (uint64_t i = 0; i < r.rdx; ++i) {
             if (!vectors[i].size)
@@ -1417,12 +1424,13 @@ long read_vector(Thread_state &thread, Registers const &r)
         }
         return 0;
     }
-    auto file = find_file(thread, r.rdi);
-    if (!file)
+    auto file = description;
+    if (file->object->kind != File_object::Kind::Regular || (file->flags & Linux_o_path))
         return -EBADF;
     std::optional<State_release> release;
-    if (file->object->local_immutable) release.emplace();
-    Position_lock lock(*file);
+    if (file->object->local_immutable && !file->shared_offset) release.emplace();
+    Position_lock lock(*file, release ? nullptr : &thread);
+    if (!lock) return release ? -EAGAIN : -EINTR;
     long copied = 0;
     for (uint64_t i = 0; i < r.rdx; ++i) {
         auto const &vector = vectors[i];
@@ -1474,7 +1482,7 @@ long control_fd(Thread_state &thread, Registers const &r)
             return description->object->kind == File_object::Kind::Memfd
                 ? memfd_seal(*description, r.rsi, r.rdx) : -EINVAL;
         case F_GETFD:
-            return files.entries()[source].close_on_exec ? FD_CLOEXEC : 0;
+            return files.entry(source).close_on_exec ? FD_CLOEXEC : 0;
         case F_SETFD:
             files.set_cloexec(source, r.rdx & FD_CLOEXEC);
             return 0;
@@ -1492,6 +1500,9 @@ long control_fd(Thread_state &thread, Registers const &r)
             __atomic_store_n(&description->status_flags(), status, __ATOMIC_RELAXED);
             return 0;
         }
+        case 1031: // F_SETPIPE_SZ
+        case 1032: // F_GETPIPE_SZ
+            return pipe_size(*description, r.rsi == 1031, r.rdx);
         case F_DUPFD:
         case F_DUPFD_CLOEXEC:
             if (int32_t(r.rdx) < 0 || r.rdx >= files.limit)

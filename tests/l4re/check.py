@@ -70,6 +70,9 @@ def validate(text, selected, work):
             "Missing, failed, or unexpected guest tasks")
     require(DONE.findall(text) == [(str(len(expected)), "0")], "Incomplete suite")
     if selected == "pool":
+        require("PASS: killed owner, EOF, CoW and quota reuse." in text, "Missing owner recovery")
+        require("PASS: sparse 2 GiB pool mapping and fork" in text, "Missing sparse pool test")
+        require("PASS: fork child synchronous signals" in text, "Missing guest exception delivery")
         require("pool inheritance passed" in text and "pool teardown passed" in text and "pool passed" in text, "Incomplete pool tests")
         require("pool residency passed" in text and "PASS: Shared mmap reservations" in text,
                 "Missing page residency or quota results")
@@ -102,12 +105,14 @@ def validate(text, selected, work):
             require("PASS: Dynamic musl auxv, relocation, constructors, TLS, shared-library syscall, and fork." in actual,
                     "Dynamic startup or fork failed")
             for feature in ("Memfd file-backed", "Eventfd counters", "Epoll level-triggered",
-                            "Epoll edge", "Named Unix sockets", "Unix socketpair and SCM_RIGHTS"):
+                            "Epoll edge", "Named Unix sockets", "Object lifetime across fork", "Unix socketpair and SCM_RIGHTS"):
                 require(f"PASS: {feature}" in actual, f"Missing dynamic test: {feature}")
         elif case == "files":
             require("PASS: File operations, private mappings, zeroing, partial protection, and unmapping." in actual,
                     "Resource operations failed")
         elif case == "quota":
+            require("PASS: killed owner, EOF, CoW and quota reuse." in actual,
+                    "Missing owner recovery")
             require("PASS: Shared mmap reservations and fork under 64 MiB." in actual,
                     "Guest reservation checks were skipped")
         elif case == "pthread":
@@ -178,6 +183,16 @@ def validate(text, selected, work):
         else:
             require(actual == (work / f"{case}.native.out").read_text(), f"Native output mismatch: {case}")
         if case == "ex-ok":
+            require("PASS: descriptor exhaustion, truncated rights and reuse." in actual,
+                    "Missing descriptor exhaustion test")
+            require("PASS: Sparse descriptor, soft limit, large poll and directory inheritance." in actual,
+                    "Missing sparse descriptor test")
+            # 起動確認の前に、渡された cap と R だけを残した複製をカーネルで比較する。
+            readers = set(re.findall(r"\[capcomp-fork\] child=(\d+) fresh-native=yes "
+                                     r"guest-restored=yes startup-caps=absent events=ro", diagnostic))
+            forks = re.findall(r"\[capcomp-fork\] parent=(\d+) child=(\d+) method=", diagnostic)
+            require(any(parent in readers and child in readers for parent, child in forks),
+                    "Missing read-only process snapshots across two fork generations")
             # exec-code.bin has one syscall per range. Scan both in the parent,
             # then only the different offset after each of the two execs.
             require(diagnostic.count("Scan: candidates=1 accepted=1 covered=0") == 4,

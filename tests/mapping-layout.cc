@@ -34,11 +34,12 @@ void boundaries()
     assert(layout.find_free(16, 28, 6) == 19 && !layout.find_free(16, 28, 7));
     assert(layout.spans.back().offset == 9);
     layout.spans.clear();
-    for (size_t i = 0; i < Capcomp::Max_mappings; ++i)
+    for (size_t i = 0; i < 16384; ++i)
         layout.spans.push_back({4 * i, 3, 0, 3, obj});
     auto full = layout.replace(1, 1);
-    assert(!layout.prepare(full));
-    assert(layout.covers(0, 3) && layout.spans.size() == Capcomp::Max_mappings);
+    install(std::move(full));
+    assert(!layout.covers(0, 3) && layout.spans.size() == 16385);
+    assert(layout.covers(2, 1) && layout.covers(4 * 16383, 3));
 }
 
 // 区間の分割・結合とは独立したページごとの参照モデルと照合する。

@@ -157,7 +157,7 @@ void init_ram_files(Fs_context &fs, std::string const &root, char const *list_pa
     if (!source.is_valid()) return;
     ram->shared = std::make_shared<Local_dataspace>();
     auto &page = *ram->shared;
-    if (l4_error(env->task()->map(env->task(), source.fpage(L4_CAP_FPAGE_RW), page.cap.get().snd_base())) < 0
+    if (page.copy_cap(source, L4_CAP_FPAGE_RW) < 0
         || page.attach(sizeof(Directory_table), L4Re::Rm::F::RW) < 0)
         fail("Cannot map shared directory table");
     if (!__atomic_load_n(&table(*ram).version, __ATOMIC_ACQUIRE) && publish_dirs(fs) < 0)

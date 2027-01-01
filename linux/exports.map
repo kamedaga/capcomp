@@ -42,6 +42,7 @@
             Capcomp::Guest_access::*;
             Capcomp::Memory_backing::*;
             Capcomp::Local_dataspace::*;
+            Capcomp::Position_lock::Position_lock*;
             Capcomp::Guest_reservation::*;
             Capcomp::prepare_executable*;
             Capcomp::Map_request::*;
@@ -51,6 +52,7 @@
             Capcomp::create_native_thread*;
             Capcomp::lock_state*;
             Capcomp::Process_guard::*;
+            Capcomp::published_process*;
             Capcomp::Device_scope::*;
             Capcomp::Files_guard::*;
             Capcomp::unlock_state*;

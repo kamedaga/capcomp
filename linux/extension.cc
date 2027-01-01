@@ -4,6 +4,17 @@
 
 namespace Capcomp {
 static Guest_setup *setups;
+static Guest_setup const *id_setup;
+
+Id_provider const *module_ids()
+{
+    return id_setup ? id_setup->ids : nullptr;
+}
+
+unsigned id_provider_index()
+{
+    return id_setup ? id_setup->index + 1 : 0;
+}
 
 long module_proc_text(Thread_state &thread, std::string const &name, std::string &text)
 {
@@ -21,10 +32,10 @@ long module_stat(Thread_state &thread, std::string const &name, Linux_stat &stat
     return 0;
 }
 
-std::shared_ptr<File_ops> restore_file(unsigned module, l4_cap_idx_t cap, std::string const *directory)
+std::shared_ptr<File_ops> restore_file(unsigned module, L4Re::Util::Unique_cap<void> cap, std::string const *directory)
 {
     for (auto s = setups; s; s = s->next)
-        if (s->index == module && s->restore_file) return s->restore_file(cap, directory);
+        if (s->index == module && s->restore_file) return s->restore_file(std::move(cap), directory);
     return {};
 }
 
@@ -46,11 +57,11 @@ long receive_file(uint32_t protocol, File_description &file, l4_cap_idx_t cap, u
     return -EOPNOTSUPP;
 }
 
-long restore_mapping(uint32_t protocol, Memory_backing &backing, l4_cap_idx_t cap)
+long restore_mapping(uint32_t protocol, Memory_backing &backing, L4Re::Util::Unique_cap<void> cap)
 {
     for (auto s = setups; s; s = s->next)
         if (s->file_protocol == protocol && s->restore_mapping)
-            return s->restore_mapping(backing, cap);
+            return s->restore_mapping(backing, std::move(cap));
     return -EOPNOTSUPP;
 }
 
@@ -86,6 +97,11 @@ void setup_guest(Thread_state &thread, Environment *environment, Module_settings
     for (auto setup = setups; setup; setup = setup->next) {
         if (saved) setup->settings = (*saved)[setup->index];
         setup->initialize(thread, environment);
+        if (setup->ids) {
+            if (id_setup || !setup->ids->allocate || !setup->ids->retire)
+                fail("Invalid or duplicate process ID provider");
+            id_setup = setup;
+        }
     }
 }
 

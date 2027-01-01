@@ -2,7 +2,8 @@
 #include <l4/re/env>
 #include <l4/re/rm>
 #include <l4/re/mem_alloc>
-#include <l4/re/util/cap_alloc>
+#include <l4/re/util/unique_cap>
+#include <vector>
 #include <l4/rtc/rtc>
 #include <l4/util/rdtsc.h>
 #include <ctime>
@@ -66,6 +67,8 @@ uintptr_t host_symbol(char const *name, bool weak)
 }
 
 struct Module {
+    // 書込み可能な LOAD の供給元はモジュールの実行中保持する。
+    std::vector<L4Re::Util::Unique_cap<L4Re::Dataspace>> writable;
     uintptr_t base;
     unsigned char *raw;
     Elf64_Phdr const *ph;
@@ -105,11 +108,12 @@ struct Module {
         long error;
         if (p.p_flags & PF_W) {
             // forkした子でも.dataと.bssは初期状態から作る。
-            auto data = L4Re::Util::cap_alloc.alloc<L4Re::Dataspace>();
-            if (!data.is_valid() || env->mem_alloc()->alloc(length, data) < 0)
+            auto data = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
+            if (!data.is_valid() || env->mem_alloc()->alloc(length, data.get()) < 0)
                 fail("module data allocation");
             error = env->rm()->attach(&address, length, Rm::F::RW,
-                                      L4::Ipc::make_cap(data, L4_CAP_FPAGE_RW));
+                                      L4::Ipc::make_cap(data.get(), L4_CAP_FPAGE_RW));
+            writable.push_back(std::move(data));
             if (error >= 0 && address == base + first)
                 std::memcpy(reinterpret_cast<void *>(base + p.p_vaddr), raw + p.p_offset, p.p_filesz);
         } else {

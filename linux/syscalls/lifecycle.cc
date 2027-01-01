@@ -1,3 +1,4 @@
+#include "../resources.h"
 #include "lifecycle.h"
 #include "identity.h"
 #include "control.h"
@@ -23,26 +24,13 @@ constexpr int Exit_code_signal = 2;
 constexpr int Exit_code_stopped = 5;
 constexpr int Exit_code_continued = 6;
 
-struct Watched_child {
-    // Linux側でreapしても、native backendが子孫へ供給中のcapを早期に取り消さない。
-    std::shared_ptr<Process_state> process;
-    std::shared_ptr<Child_task> child;
-};
-std::vector<Watched_child> watched;
+// wait 後も子孫への資源供給が終わるまで native Task の参照を保持する。
+std::vector<std::shared_ptr<Child_task>> watched;
 pthread_t receiver_id;
 L4::Cap<L4::Thread> receiver_cap;
 bool receiver_started = false;
 bool receiver_stopping = false;
 std::weak_ptr<Process_state> native_process;
-
-bool parent_dead(Process_state const &process)
-{
-    if (!process.family || !process.parent_pid)
-        return false;
-    auto bits = reinterpret_cast<uint32_t const *>(process.family->ids.data) + 1;
-    return __atomic_load_n(bits + process.parent_pid / 32, __ATOMIC_ACQUIRE)
-           & (uint32_t(1) << (process.parent_pid % 32));
-}
 
 void send_up(long protocol, l4_umword_t const *words, unsigned count)
 {
@@ -54,73 +42,88 @@ void send_up(long protocol, l4_umword_t const *words, unsigned count)
         fail("Cannot forward a process lifecycle event");
 }
 
+void notify_exit(Process_state &parent, Child_task &child);
+
 void adopt(std::shared_ptr<Child_task> const &child)
 {
-    // 再親子付け後は元のclone終了signalによらず、initの通常のwait対象へ揃える。
+    // clone の終了シグナルによらず init の通常の wait 対象へ移す。
     child->clone_child = false;
+    child->adopted = true;
+    child->parent.reset();
     auto root = native_process.lock();
     if (root && !root->fork_child) {
-        bool present = false;
-        for (auto const &record : root->children) {
-            if (record->pid == child->pid)
-                present = true;
-        }
-        if (!present)
-            root->children.push_back(child);
-        if (auto local = child->local_process.lock()) {
-            local->parent = root;
-            local->parent_pid = 1;
-        }
-        if (child->exited)
-            child_exited(*root, *child, child->status, child->termination_signal);
+        if (find_child(*root, child->pid) || !root->process_index->adopt(child)) return;
+        child->parent = root;
+        root->children.push_back(child);
+        if (child->exited())
+            notify_exit(*root, *child);
+        else
+            root->child_events.notify();
     } else {
-        l4_umword_t words[] = {child->pid, l4_umword_t(child->status), l4_umword_t(child->termination_signal),
-                              l4_umword_t(child->clone_child) | (l4_umword_t(child->exited) << 1)};
-        send_up(Adopt_protocol, words, 4);
+        // 旧親がすでに消費した停止・再開イベントを新しい親に再通知しない。
+        l4_umword_t words[] = {child->pid, child->exited(), l4_umword_t(child->status),
+                              l4_umword_t(child->termination_signal), child->group,
+                              child->seen_stops, child->seen_continues};
+        send_up(Adopt_protocol, words, std::size(words));
     }
     notify_control_change();
 }
 
-void forwarded_exit(uint32_t pid, int status, int signal)
+// 直接の子と、別 Task から引き継いだ子の終了を同じ経路で確定する。
+void publish_exit(Child_task &child, int status, int signal, uint32_t group);
+
+void forwarded_exit(uint32_t via, uint32_t pid, int status, int signal, uint32_t group)
 {
     auto root = native_process.lock();
     if (root && !root->fork_child) {
         for (auto const &record : root->children) {
-            if (record->pid == pid) {
-                child_exited(*root, *record, status, signal);
+            if (record->pid == pid && record->forwarded_by == via) {
+                auto child = record; // 自動回収で children から外れても保持する。
+                publish_exit(*child, status, signal, group);
                 break;
             }
         }
     } else {
-        l4_umword_t words[] = {pid, l4_umword_t(status), l4_umword_t(signal)};
-        send_up(Forward_exit_protocol, words, 3);
+        l4_umword_t words[] = {pid, l4_umword_t(status), l4_umword_t(signal), group};
+        send_up(Forward_exit_protocol, words, std::size(words));
     }
 }
 
-struct Child_match {
-    std::shared_ptr<Child_task> child;
-    std::shared_ptr<Process_state> parent;
-};
-
-Child_match find_notifying_child(l4_umword_t label)
+// 同じ子から guest 終了と native 終了が届いても、wait 用の結果は一度だけ確定する。
+void publish_exit(Child_task &child, int status, int signal, uint32_t group)
 {
-    Child_match match;
-    for (auto const &record : watched) {
-        if ((uintptr_t(record.child->pid) << 2) == (label & ~uintptr_t(3))) {
-            match.child = record.child;
-            match.parent = record.process;
-        }
+    if (child.phase == Child_task::Starting) {
+        child.phase = Child_task::Failed;
+        return;
     }
-    return match;
+    if (child.phase != Child_task::Running) return;
+    child.group = group;
+    child.phase = Child_task::Zombie;
+    child.status = status;
+    child.termination_signal = signal;
+    if (auto parent = child.parent.lock())
+        notify_exit(*parent, child);
+    else if (child.adopted)
+        forwarded_exit(0, child.pid, status, signal, child.group);
 }
 
-struct Notification_effects {
-    bool backend_exited = false;
-    std::shared_ptr<Child_task> orphan;
-    uint32_t forwarded_pid = 0;
-    int forwarded_status = 0;
-    int forwarded_signal = 0;
-};
+void complete_child(Child_task &child, Family_events const &events, int status, int signal)
+{
+    uint32_t group = child.group;
+    if (child.phase == Child_task::Running) {
+        auto job = events.read(child.pid);
+        if (job.pid) group = job.group;
+    }
+    publish_exit(child, status, signal, group);
+}
+
+std::shared_ptr<Child_task> find_notifying_child(l4_umword_t label)
+{
+    for (auto const &child : watched)
+        if ((uintptr_t(child->pid) << 2) == (label & ~uintptr_t(3)))
+            return child;
+    return {};
+}
 
 void remember_file_faults(Child_task &child, l4_umword_t const *words, unsigned count)
 {
@@ -130,7 +133,7 @@ void remember_file_faults(Child_task &child, l4_umword_t const *words, unsigned 
     }
     constexpr unsigned Words_per_range = 3;
     if (words[0] != 1 || (count - 1) % Words_per_range
-        || child.file_faults.size() + (count - 1) / Words_per_range > Max_mappings)
+        || (count - 1) / Words_per_range > child.file_faults.max_size() - child.file_faults.size())
         return;
     for (unsigned i = 1; i + 2 < count; i += Words_per_range) {
         uintptr_t first = words[i];
@@ -167,72 +170,52 @@ int exception_signal(Child_task const &child, l4_exc_regs_t const &exception)
     return 11;
 }
 
-Notification_effects handle_notification(l4_msgtag_t tag, l4_umword_t label,
-                                          l4_umword_t const *incoming, Child_match const &match)
+void handle_notification(l4_msgtag_t tag, l4_umword_t label, l4_umword_t const *mr,
+                         std::shared_ptr<Child_task> const &child)
 {
-    auto const &child = match.child;
-    auto const &parent = match.parent;
-    auto mr = incoming;
     auto protocol = l4_msgtag_label(tag);
-    unsigned word_count = l4_msgtag_words(tag);
-    Notification_effects effects;
-    if (child && protocol == Fork_ready_protocol && word_count == 1) {
-        child->ready = mr[0] == 0;
-    } else if (child && child->vfork && protocol == Vfork_done_protocol && !word_count) {
+    unsigned count = l4_msgtag_words(tag);
+    if (child && child->vfork && protocol == Vfork_done_protocol && !count) {
         child->vfork_done = true;
-    } else if (child && protocol == Guest_exit_protocol && word_count == 2) {
-        if (parent->exited) {
-            child->status = mr[0];
-            child->termination_signal = mr[1];
-            child->exited = true;
-            effects.forwarded_pid = child->pid;
-            effects.forwarded_status = child->status;
-            effects.forwarded_signal = child->termination_signal;
-        } else {
-            child_exited(*parent, *child, mr[0], mr[1]);
+    } else if (child && protocol == Guest_exit_protocol && count == 1) {
+        // The native exit message has no signal field. Record it here, but
+        // keep the child running for wait purposes until native teardown.
+        if (child->phase == Child_task::Running)
+            child->termination_signal = mr[0];
+    } else if (child && protocol == Guest_exit_protocol && count == 2) {
+        complete_child(*child, child->native->process_index->events(), mr[0], mr[1]);
+    } else if (child && protocol == Adopt_protocol && count == 7 && mr[0] > 1 && mr[0] < Id_limit) {
+        auto orphan = std::make_shared<Child_task>();
+        orphan->pid = mr[0];
+        orphan->phase = mr[1] ? Child_task::Zombie : Child_task::Running;
+        orphan->status = mr[2];
+        orphan->termination_signal = mr[3];
+        orphan->group = mr[4];
+        orphan->notified_stops = orphan->seen_stops = mr[5];
+        orphan->notified_continues = orphan->seen_continues = mr[6];
+        orphan->forwarded_by = child->pid;
+        adopt(orphan);
+    } else if (child && protocol == Forward_exit_protocol && count == 4) {
+        forwarded_exit(child->pid, mr[0], mr[1], mr[2], mr[3]);
+    } else if (child && protocol == File_fault_protocol && count >= 1) {
+        remember_file_faults(*child, mr, count);
+    } else if (child && ((protocol == L4RE_PROTO_PARENT && count == 3 && !mr[0] && !mr[1])
+                          || protocol == L4_PROTO_EXCEPTION)) {
+        int signal = child->termination_signal;
+        if (protocol == L4_PROTO_EXCEPTION) {
+            auto exception = reinterpret_cast<l4_exc_regs_t const *>(mr);
+            signal = exception_signal(*child, *exception);
+            std::printf("[capcomp-process] event=exception pid=%u trap=%lu pc=%#lx signal=%d\n",
+                        child->pid, exception->trapno, l4_utcb_exc_pc(exception), signal);
         }
-    } else if (child && protocol == Adopt_protocol && word_count == 4) {
-        effects.orphan = std::make_shared<Child_task>();
-        effects.orphan->pid = mr[0];
-        effects.orphan->status = mr[1];
-        effects.orphan->termination_signal = mr[2];
-        effects.orphan->clone_child = mr[3] & 1;
-        effects.orphan->exited = mr[3] & 2;
-        effects.orphan->indirect = true;
-    } else if (child && protocol == Forward_exit_protocol && word_count == 3) {
-        // 転送中のIPCは同じUTCBを使うので、入力をCの値へ退避してから上へ送る。
-        effects.forwarded_pid = mr[0];
-        effects.forwarded_status = mr[1];
-        effects.forwarded_signal = mr[2];
-    } else if (child && protocol == L4RE_PROTO_PARENT
-               && word_count == 3 && !mr[0] && !mr[1]) {
-        if (!child->exited) {
-            // guest終了をnative通知へ揃えた子も、親guestが先に消えた場合はPID 1へ転送する。
-            if (parent->exited) {
-                child->status = mr[2] & 255;
-                child->termination_signal = 0;
-                child->exited = true;
-                effects.forwarded_pid = child->pid;
-                effects.forwarded_status = child->status;
-            } else {
-                child_exited(*parent, *child, mr[2] & 255);
-            }
-        }
-        effects.backend_exited = true;
-    } else if (child && protocol == File_fault_protocol && word_count >= 1) {
-        remember_file_faults(*child, mr, word_count);
-    } else if (child && protocol == L4_PROTO_EXCEPTION) {
-        auto exception = reinterpret_cast<l4_exc_regs_t const *>(incoming);
-        int signal = exception_signal(*child, *exception);
-        std::printf("[capcomp-process] event=exception pid=%u trap=%lu pc=%#lx signal=%d\n",
-                    child->pid, exception->trapno, l4_utcb_exc_pc(exception), signal);
-        child_exited(*parent, *child, 0, signal);
-        effects.backend_exited = true;
+        complete_child(*child, child->native->process_index->events(), signal ? 0 : mr[2] & 255, signal);
+        child->native->process_index->drop_branch(child->pid);
+        child->stop();
+        unregister_child(child);
     } else {
         std::printf("[capcomp-process] event=invalid-notification label=%#lx protocol=%ld\n",
                     label, protocol);
     }
-    return effects;
 }
 
 void *receive_exits(void *)
@@ -258,21 +241,42 @@ void *receive_exits(void *)
             continue;
         }
 
-        auto match = find_notifying_child(label);
-        auto effects = handle_notification(tag, label, incoming, match);
-        l4_utcb_mr()->mr[0] = 0;
-        l4_ipc_reply(L4_INVALID_CAP, l4_utcb(), l4_msgtag(0, 1, 0, 0), L4_IPC_NEVER);
-        // 上位へcallする前に現在の送信元へreplyし、暗黙reply先を入れ子IPCで失わない。
-        if (effects.orphan)
-            adopt(effects.orphan);
-        if (effects.forwarded_pid)
-            forwarded_exit(effects.forwarded_pid, effects.forwarded_status, effects.forwarded_signal);
-        // guest終了とnative backend終了は別。孤児へ供給中の資源を前者だけで取り消さない。
-        if (effects.backend_exited) {
-            match.child->stop();
-            watched.erase(std::remove_if(watched.begin(), watched.end(),
-                [&](auto const &record) { return record.child == match.child; }), watched.end());
+        if (label & Signal_routes::Label) {
+            auto root = native_process.lock();
+            if (root && root->process_index && root->process_index->is_root()) {
+                auto &index = *root->process_index;
+                auto sender = (label & ~Signal_routes::Label) >> 2;
+                if (l4_msgtag_label(tag) == Job_control::Protocol)
+                    index.jobs().reply(index, sender, tag, incoming);
+                else
+                    index.signals().reply(index, sender, tag, incoming);
+                unlock_state();
+                continue;
+            }
         }
+        if (label & Process_index::Label) {
+            auto branch = find_notifying_child(label & ~Process_index::Label);
+            if (branch) {
+                branch->native->process_index->reply(branch->pid, tag, incoming);
+                unlock_state();
+                continue;
+            }
+        }
+        auto child = find_notifying_child(label);
+        bool ready = child && l4_msgtag_label(tag) == Fork_ready_protocol && l4_msgtag_words(tag) == 1
+            && child->phase == Child_task::Starting;
+        if (ready) {
+            // 子が reply 直後に終了しても、生存ビットを再度立てない。
+            child->phase = incoming[0] == 0 ? Child_task::Running : Child_task::Failed;
+            if (child->ready()) child->native->process_index->start(child);
+        }
+        // 先に reply を返す。上位への同期 IPC で暗黙の返信先を失わないようにする。
+        // 終了させる例外送信元は stop() までブロックさせる。再開すると同じ命令で再度 fault する。
+        if (!child || l4_msgtag_label(tag) != L4_PROTO_EXCEPTION) {
+            l4_utcb_mr()->mr[0] = 0;
+            l4_ipc_reply(L4_INVALID_CAP, l4_utcb(), l4_msgtag(0, 1, 0, 0), L4_IPC_NEVER);
+        }
+        if (!ready) handle_notification(tag, label, incoming, child);
         notify_control_change();
         unlock_state();
     }
@@ -290,7 +294,7 @@ void register_thread(Thread_state &thread)
     }
     thread.refresh_id_cache();
     register_control_process(thread.process);
-    if (thread.process->family)
+    if (thread.process->process_index)
         start_control();
 }
 
@@ -333,57 +337,39 @@ uint32_t native_pid()
     return native ? native->pid : 1;
 }
 
-long ensure_family(Process_state &process)
+long ensure_process_index(Process_state &process)
 {
-    if (!process.family) {
-        auto memory = L4Re::Env::env()->get_cap<L4Re::Mem_alloc>("linux_process");
-        auto allocator = memory.is_valid() ? memory : process.address_space->memory;
-        if (!allocator.is_valid())
-            return -EACCES;
-        auto family = std::make_shared<Process_family>();
-        family->memory = memory;
-        long result = family->ids.allocate(Process_family::Bytes, allocator);
-        if (result < 0)
-            return -ENOMEM;
-        *reinterpret_cast<uint32_t *>(family->ids.data) = process.pid + 1;
-        new (&family->control()) Family_control{};
-        auto &record = family->control().processes[0];
-        record.pid = process.pid;
-        record.uid = process.identity.uid;
-        record.gid = process.identity.gid;
-        if (!process.threads.empty())
-            record.comm = process.threads.front()->comm;
-        record.parent = process.parent_pid;
-        record.group = process.pid;
-        // 外部から指定された親のセッション内に独立したgroupを作る。
-        record.session = process.parent_pid ? process.parent_pid : process.pid;
-        record.native_task = native_pid();
-        process.family = std::move(family);
+    if (!process.process_index) {
+        if (!process.pid || process.pid >= Id_limit)
+            return -EAGAIN;
+        auto index = std::make_shared<Process_index>();
+        if (long error = index->start_root(process)) return error;
+        process.process_index = std::move(index);
     }
     start_control();
     return 0;
 }
 
-uint32_t allocate_tid(Process_state &process, long *error, bool same_group)
+void retire_process_id(uint32_t id)
+{
+    if (auto provider = module_ids()) provider->retire(id);
+}
+
+long allocate_id(Process_state &process, Id_kind kind)
 {
     // 既存の子Task内でのスレッド作成には、新しいTaskの生成権限を必要としない。
-    if (!L4Re::Env::env()->get_cap<L4Re::Mem_alloc>("linux_process").is_valid()
-        && !(same_group && process.fork_child)) {
-        *error = -EACCES;
-        return 0;
-    }
-    *error = ensure_family(process);
-    if (*error < 0)
-        return 0;
-    auto ids = reinterpret_cast<uint32_t *>(process.family->ids.data);
-    uint32_t id = __atomic_load_n(ids, __ATOMIC_RELAXED);
-    do {
-        if (id < 2 || id >= (Page_size / sizeof(uint32_t) - 1) * 32) {
-            *error = -EAGAIN;
-            return 0;
-        }
-    } while (!__atomic_compare_exchange_n(ids, &id, id + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
-    return id;
+    if (!resource_caps().process.is_valid()
+        && !(kind == Id_kind::Thread && process.fork_child))
+        return -EACCES;
+    if (long error = ensure_process_index(process)) return error;
+    auto provider = module_ids();
+    if (!provider) return process.process_index->allocate_id(kind);
+    long id = provider->allocate(kind);
+    if (id < 0) return id;
+    if (id < 2 || id >= Id_limit) return -EIO;
+    long result = process.process_index->allocate_id(kind, id);
+    if (result < 0) provider->retire(id);
+    return result;
 }
 
 L4::Cap<L4::Thread> child_receiver()
@@ -399,21 +385,34 @@ L4::Cap<L4::Thread> child_receiver()
     return receiver_cap;
 }
 
-void register_child(std::shared_ptr<Process_state> const &process,
-                    std::shared_ptr<Child_task> const &child)
+void register_child(std::shared_ptr<Child_task> const &child)
 {
-    watched.push_back({process, child});
+    watched.push_back(child);
 }
 
 void unregister_child(std::shared_ptr<Child_task> const &child)
 {
-    watched.erase(std::remove_if(watched.begin(), watched.end(),
-        [&](auto const &record) { return record.child == child; }), watched.end());
+    watched.erase(std::remove(watched.begin(), watched.end(), child), watched.end());
+}
+
+Child_task const *find_child(Process_state const &parent, uint32_t pid)
+{
+    for (auto const &child : parent.children)
+        if (child->pid == pid) return child.get();
+    return nullptr;
+}
+
+uint32_t Child_task::parent_pid() const
+{
+    auto owner = parent.lock();
+    return adopted || !owner ? 1 : owner->pid;
 }
 
 uint32_t parent_pid(Process_state const &process)
 {
-    return parent_dead(process) ? 1 : process.parent_pid;
+    if (process.parent_record) return process.parent_record->parent_pid();
+    if (process.fork_child) return process.process_index->events().process(process.pid).view.parent;
+    return process.external_parent_pid;
 }
 
 bool retiring_fork_task(Process_state const &process)
@@ -425,9 +424,11 @@ void process_exited(Thread_state &thread)
 {
     auto &process = *thread.process;
     process.exited = true;
-    record_exit(process);
     release_vfork(process);
-    if (process.family) process.family->retire_id(process.pid);
+    if (process.process_index) {
+        if (!process.fork_child && !process.parent_record) process.process_index->exit(process.pid);
+        if (!process.parent_record) retire_process_id(process.pid);
+    }
     // Linuxの親は既に終了した。native backendだけ残し、子の親子関係はPID 1へ移す。
     if (!watched.empty() && !process.address_space->execution_threads)
         process.address_space->release_mappings();
@@ -436,18 +437,17 @@ void process_exited(Thread_state &thread)
         adopt(child);
     auto native = native_process.lock();
     if (native.get() == &process && process.fork_child) {
-        // 孤児へ資源を供給する場合とsignal終了はguest終了を先に知らせる。それ以外はnative終了通知に揃え、
-        // wait直後のforkが前のTask/Thread/FPU状態と一時的に重なってkernel quotaを使い切らないようにする。
-        if (!watched.empty() || process.address_space->execution_threads || process.termination_signal) {
+        // A surviving guest still needs this backend. Only in that case
+        // must the parent be able to reap before native task destruction.
+        if (!retiring_fork_task(process)) {
             l4_umword_t words[] = {l4_umword_t(process.exit_status), l4_umword_t(process.termination_signal)};
             send_up(Guest_exit_protocol, words, 2);
+        } else if (process.termination_signal) {
+            l4_umword_t signal = process.termination_signal;
+            send_up(Guest_exit_protocol, &signal, 1);
         }
-    } else if (auto parent = process.parent.lock()) {
-        if (auto child = process.parent_record.lock()) {
-            if (parent->exited)
-                forwarded_exit(child->pid, process.exit_status, process.termination_signal);
-            else child_exited(*parent, *child, process.exit_status, process.termination_signal);
-        }
+    } else if (process.parent_record) {
+        complete_child(*process.parent_record, process.process_index->events(), process.exit_status, process.termination_signal);
     }
 }
 
@@ -465,19 +465,23 @@ void drain_native_children()
         wait_state_change();
 }
 
-void child_exited(Process_state &parent, Child_task &child, int status, int signal)
+namespace {
+void reap_child(Process_state &parent, Child_task &child)
 {
-    child.status = status;
-    child.termination_signal = signal;
-    child.exited = true;
+    child.phase = Child_task::Reaped;
+    parent.process_index->reap(child.pid);
+    retire_process_id(child.pid);
+    parent.children.erase(std::remove_if(parent.children.begin(), parent.children.end(),
+        [&](auto const &record) { return record.get() == &child; }), parent.children.end());
     parent.child_events.notify();
-    if (parent.family) {
-        Family_lock lock(*parent.family);
-        if (auto record = find_record(lock.get(), child.pid)) {
-            record->state = Process_record::Exited;
-            child.group = record->group;
-        }
-    }
+}
+
+void notify_exit(Process_state &parent, Child_task &child)
+{
+    parent.process_index->exit(child.pid);
+    int signal = child.termination_signal;
+    int status = child.status;
+    parent.child_events.notify();
     if (!child.clone_child) {
         auto const &action = parent.signal_actions->entries[Signal_child];
         if (action.handler != Ignore_handler && !(parent.pending_signals & (Child_signal_bit))) {
@@ -491,9 +495,7 @@ void child_exited(Process_state &parent, Child_task &child, int status, int sign
         }
         // SIG_DFLと明示的なSIG_IGNは異なる。後者とNOCLDWAITだけはzombieを残さない。
         if (action.handler == Ignore_handler || (action.flags & No_child_wait)) {
-            reap_process_record(parent, child.pid);
-            parent.children.erase(std::remove_if(parent.children.begin(), parent.children.end(),
-                [&](auto const &record) { return record.get() == &child; }), parent.children.end());
+            reap_child(parent, child);
         }
     }
     // 受信Threadからの通知でも、getpidだけを繰り返す親に次の安全点を作る。
@@ -502,7 +504,6 @@ void child_exited(Process_state &parent, Child_task &child, int status, int sign
     notify_control_change();
 }
 
-namespace {
 constexpr uint64_t Wait_no_hang = 1;
 constexpr uint64_t Wait_stopped = 2;
 constexpr uint64_t Wait_exited = 4;
@@ -522,14 +523,14 @@ bool matches_wait_request(Process_state const &process, Child_task const &child,
         return false;
     if (wanted > 0 && uint32_t(wanted) != child.pid)
         return false;
-    if (wanted == 0 && group != process_record(process, process.pid).group)
+    if (wanted == 0 && group != process.process_index->events().read(process.pid).group)
         return false;
     if (wanted < -1 && uint64_t(group) != uint64_t(-int64_t(wanted)))
         return false;
     return (options & Wait_all) || child.clone_child == bool(options & Wait_clone);
 }
 
-Child_info wait_info(Child_task const &child, Process_record const &record, bool exited, bool stopped)
+Child_info wait_info(Child_task const &child, Job_record const &record, bool exited, bool stopped)
 {
     Child_info result{};
     result.signo = Signal_child;
@@ -548,7 +549,7 @@ Child_info wait_info(Child_task const &child, Process_record const &record, bool
     return result;
 }
 
-int wait_status(Child_task const &child, Process_record const &record, bool exited, bool stopped)
+int wait_status(Child_task const &child, Job_record const &record, bool exited, bool stopped)
 {
     if (exited)
         return child.termination_signal ? child.termination_signal : child.status << 8;
@@ -568,15 +569,21 @@ long collect_child(Thread_state &thread, int32_t wanted, uint64_t options,
         bool found = false;
         for (auto i = process.children.begin(); i != process.children.end(); ++i) {
             auto child = *i;
-            auto record = process_record(process, child->pid);
+            if (!child->ready()) continue;
+            // 終了した子の回収には共有のジョブ制御情報を再参照しない。
+            bool zombie = child->phase == Child_task::Zombie;
+            Job_record record{};
+            if (!zombie && ((options & (Wait_stopped | Wait_continued)) || wanted == 0
+                            || wanted < -1 || only_group))
+                record = process.process_index->events().read(child->pid);
             uint32_t group = record.pid ? record.group : child->group;
             if (!matches_wait_request(process, *child, group, wanted, options, only_group))
                 continue;
             found = true;
-            bool stop = (options & Wait_stopped) && record.state == Process_record::Stopped
+            bool stop = (options & Wait_stopped) && record.state == Job_record::Stopped
                 && record.stops != child->seen_stops;
-            bool continued = (options & Wait_continued) && record.continues != child->seen_continues;
-            bool exited = child->exited && (!info || (options & Wait_exited));
+            bool continued = !zombie && (options & Wait_continued) && record.continues != child->seen_continues;
+            bool exited = zombie && (!info || (options & Wait_exited));
             if (!exited && !stop && !continued)
                 continue;
             // 同じVMの兄弟はwait中に出力先を解除できる。回収を確定する直前に再検査する。
@@ -594,9 +601,7 @@ long collect_child(Thread_state &thread, int32_t wanted, uint64_t options,
             long pid = child->pid;
             if (!(options & Nowait)) {
                 if (exited) {
-                    reap_process_record(process, child->pid);
-                    process.children.erase(i);
-                    process.child_events.notify();
+                    reap_child(process, *child);
                 } else if (stop) {
                     child->seen_stops = record.stops;
                 } else {
@@ -643,8 +648,11 @@ long wait_child_id(Thread_state &thread, Registers const &r)
     if (r.rdi == Select_group && r.rsi > INT32_MAX)
         return -EINVAL;
     uint32_t group = 0;
-    if (r.rdi == Select_group)
-        group = r.rsi ? r.rsi : process_record(*thread.process, thread.process->pid).group;
+    if (r.rdi == Select_group) {
+        group = r.rsi;
+        if (!group && thread.process->process_index)
+            group = thread.process->process_index->events().read(thread.process->pid).group;
+    }
     int32_t wanted = r.rdi == Select_pid ? int32_t(r.rsi) : -1;
     return collect_child(thread, wanted, r.r10, r.rdx, true, group);
 }

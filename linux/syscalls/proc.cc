@@ -1,5 +1,6 @@
 #include "control.h"
 #include "proc.h"
+#include "terminal.h"
 #include "../extension.h"
 #include "ram_files.h"
 #include "memfd.h"
@@ -19,15 +20,6 @@ bool set_executable(Address_space &space, char const *path)
     space.info.executable[0] = '/';
     std::memcpy(space.info.executable + 1, name.c_str(), name.size() + 1);
     return true;
-}
-
-static void publish_comm(Thread_state const &thread)
-{
-    auto &process = *thread.process;
-    if (thread.tid != process.pid || !process.family) return;
-    Family_lock lock(*process.family);
-    if (auto record = find_record(lock.get(), process.pid))
-        record->comm = thread.comm;
 }
 
 void reset_comm(Thread_state &thread)
@@ -180,7 +172,7 @@ long proc_link(Thread_state &thread, std::string const &name, std::string &targe
         if (name.size() == 13)
             return -ENOENT;
         for (char c : name.substr(13)) {
-            if (c < '0' || c > '9' || (fd = fd * 10 + c - '0') >= Max_fds)
+            if (c < '0' || c > '9' || (fd = fd * 10 + c - '0') >= Nr_open)
                 return -ENOENT;
         }
         auto file = thread.files->get(fd);
@@ -219,7 +211,7 @@ long proc_link(Thread_state &thread, std::string const &name, std::string &targe
 // 同じプロセス表のPIDだけを扱う。別Taskのアドレスやネイティブの状態は公開しない。
 static bool family_proc(Process_state const &process, std::string const &name, std::string &text)
 {
-    if (!process.family || name.compare(0, 5, "proc/") || name.size() <= 5 || name[5] == '0')
+    if (!process.process_index || name.compare(0, 5, "proc/") || name.size() <= 5 || name[5] == '0')
         return false;
     uint32_t pid = 0;
     size_t i = 5;
@@ -229,25 +221,34 @@ static bool family_proc(Process_state const &process, std::string const &name, s
         pid = pid * 10 + digit;
     }
     bool status = name.compare(i, name.npos, "/status") == 0;
-    if (!pid || (!status && name.compare(i, name.npos, "/stat"))) return false;
-    auto record = process_record(process, pid);
-    if (!record.pid || record.reaped) return false;
-    char state = record.state == Process_record::Exited ? 'Z'
-               : record.state == Process_record::Stopped ? 'T' : 'R';
+    bool comm = name.compare(i, name.npos, "/comm") == 0;
+    if (!pid || (!status && !comm && name.compare(i, name.npos, "/stat"))) return false;
+    auto record = process.process_index->events().process(pid);
+    if (!record.job.pid) return false;
+    if (comm) {
+        text = std::string(record.comm.data()) + "\n";
+        return true;
+    }
+    auto const &job = record.job;
+    auto ppid = record.view.parent;
+    bool zombie = record.view.kind == Process_view::Zombie;
+    char state = zombie ? 'Z'
+               : job.state == Job_record::Stopped ? 'T' : 'R';
     if (status) {
         char buf[512];
         std::snprintf(buf, sizeof(buf), "Name:\t%.15s\nState:\t%c\nTgid:\t%u\nPid:\t%u\nPPid:\t%u\n"
                       "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
-                      record.comm.data(), state, pid, pid, record.parent,
+                      record.comm.data(), state, pid, pid, ppid,
                       record.uid.real, record.uid.effective, record.uid.saved, record.uid.effective,
                       record.gid.real, record.gid.effective, record.gid.saved, record.gid.effective);
         text = buf;
     } else {
-        record.comm.back() = 0;
         text = std::to_string(pid) + " (" + record.comm.data() + ") " + state
-            + " " + std::to_string(record.parent) + " " + std::to_string(record.group)
-            + " " + std::to_string(record.session);
-        for (size_t field = 7; field <= 52; ++field) text += " 0";
+            + " " + std::to_string(ppid) + " " + std::to_string(job.group)
+            + " " + std::to_string(job.session);
+        auto foreground = process.process_index->events().foreground(job.session);
+        text += " " + std::to_string(foreground < 0 ? 0 : Console_device) + " " + std::to_string(foreground);
+        for (size_t field = 9; field <= 52; ++field) text += " 0";
         text += "\n";
     }
     return true;
@@ -307,6 +308,18 @@ long proc_file(Thread_state &thread, std::string const &name, std::shared_ptr<Fi
         // 未計測のCPU時間などはゼロとし、nativeの番地は返さない。
         uint64_t fields[53]{};
         fields[4] = parent_pid(process);
+        int foreground = -1;
+        if (process.process_index) {
+            auto &events = process.process_index->events();
+            auto job = events.read(process.pid);
+            fields[5] = job.group;
+            fields[6] = job.session;
+            foreground = events.foreground(job.session);
+            if (foreground >= 0) fields[7] = Console_device;
+        } else {
+            fields[5] = process.pid;
+            fields[6] = process.external_parent_pid ? process.external_parent_pid : process.pid;
+        }
         auto sched = main.scheduling_policy;
         fields[18] = sched.priority ? -1 - sched.priority : 20 + std::min(main.nice, main.inherited_nice);
         fields[40] = sched.priority;
@@ -318,7 +331,7 @@ long proc_file(Thread_state &thread, std::string const &name, std::shared_ptr<Fi
         fields[49] = info.arguments + info.argument_bytes;
         text = std::to_string(process.pid) + " (" + main.comm.data() + ") R";
         for (size_t i = 4; i <= 52; ++i)
-            text += " " + std::to_string(fields[i]);
+            text += " " + (i == 8 ? std::to_string(foreground) : std::to_string(fields[i]));
         text += "\n";
     } else if (name == "proc/self/status" || name == "proc/" + std::to_string(process.pid) + "/status") {
         char status[512];
@@ -343,7 +356,7 @@ long proc_file(Thread_state &thread, std::string const &name, std::shared_ptr<Fi
         return -ENOMEM;
     std::memcpy(snapshot.data, text.data(), text.size());
     file = std::make_shared<File_object>();
-    file->dataspace = snapshot.cap.release();
+    file->dataspace = std::move(snapshot.cap);
     file->data = snapshot.data;
     snapshot.data = nullptr;
     file->size = text.size();

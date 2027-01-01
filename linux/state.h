@@ -4,6 +4,7 @@
 #include "syscalls/wait_queue.h"
 #include "fd_table.h"
 #include "syscalls/identity.h"
+#include <map>
 #include "syscalls/seccomp.h"
 #include <array>
 #include <atomic>
@@ -19,7 +20,12 @@ namespace Capcomp {
 struct Address_space;
 struct Fs_context;
 struct Shared_pipe;
-struct Process_family;
+class Process_index;
+struct Signal_endpoint;
+struct Signal_source {
+    uint32_t pid, uid;
+    int32_t code;
+};
 struct Exec_image;
 struct Child_task;
 struct Native_task;
@@ -82,29 +88,34 @@ struct Syscall_counters {
 // VM・fd表・FSの共有指定を一つのboolへまとめない。
 struct Process_state {
     uint64_t memlock[2] = {1ULL << 30, 1ULL << 30};
+    unsigned nofile_hard = Nr_open;
     uint64_t nice_limit[2] = {};
     bool allow_realtime = false;
     Guest_identity identity;
     bool fork_child = false;
     uint32_t pid = 1;
-    uint32_t parent_pid = 0;
+    uint32_t external_parent_pid = 0; // プロセス表の起点だけに設定する。
     std::shared_ptr<Address_space> address_space;
     std::shared_ptr<Fd_table> files = std::make_shared<Fd_table>();
     std::shared_ptr<Fs_context> filesystem;
     // exit_thread が終了したスレッドの統計だけを一度ずつ加算する。
     Syscall_counters retired_counters;
-    std::shared_ptr<Process_family> family;
+    std::shared_ptr<Process_index> process_index;
     std::vector<std::shared_ptr<Child_task>> children;
     Wait_queue child_events;
     std::shared_ptr<Signal_actions> signal_actions = std::make_shared<Signal_actions>();
     std::vector<struct Thread_state *> threads;
     // Optional policy update, called under the state locks by the control thread.
     void (*sync_scheduling)(Thread_state &) = nullptr;
+    std::shared_ptr<Signal_endpoint> signal_endpoint;
+    uint64_t observed_terminal = 0;
     uint64_t observed_signal_generation = 0;
+    bool stop_reported = false;
     uint64_t pending_signals = 0;
+    std::map<unsigned, Signal_source> signal_sources;
     Child_info child_info;
-    std::weak_ptr<Process_state> parent;
-    std::weak_ptr<Child_task> parent_record;
+    // CLONE_VM の子は親の終了後も転送先を保持する。Child_task から親への参照は弱参照。
+    std::shared_ptr<Child_task> parent_record;
     bool group_exiting = false;
     bool stopped = false;
     bool fork_waiting = false;
@@ -156,6 +167,7 @@ struct Thread_state {
     Scheduling_policy scheduling_policy;
     bool no_new_privs = false;
     uint64_t timer_slack = 50000;
+    uint64_t scheduling_revision = 0;
     uint32_t scheduling_group = 0; // Opaque to the Linux layer.
     int inherited_nice = 19;
     static constexpr unsigned Default_quantum_us = 3000;
@@ -175,6 +187,7 @@ struct Thread_state {
     uintptr_t signal_stack = 0;
     size_t signal_stack_size = 0;
     uint64_t pending_signals = 0;
+    std::map<unsigned, Signal_source> signal_sources;
     std::vector<uintptr_t> signal_frames;
     bool restore_signal_mask = false;
     uint64_t saved_signal_mask = 0;

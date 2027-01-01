@@ -77,7 +77,7 @@ long write_file(Thread_state &thread, Registers const &r)
         && (__atomic_load_n(&description->status_flags(), __ATOMIC_RELAXED) & O_ACCMODE) == O_RDONLY)
         return -EBADF;
     // 既定のlogへのフォールバックは、明示的な出力権限の不足を隠してしまう。
-    if (kind == File_object::Kind::Console && !description->object->console.is_valid())
+    if (!description->object->terminal && kind == File_object::Kind::Console && !description->object->console.is_valid())
         return -EACCES;
     if (r.rdx > LONG_MAX)
         return -EINVAL;
@@ -95,7 +95,7 @@ long write_file(Thread_state &thread, Registers const &r)
     if (kind == File_object::Kind::Pipe_write)
         return transfer_pipe(thread, *description, &vector, 1, r.rdx, true);
     if (kind == File_object::Kind::Temporary)
-        return transfer_temporary(*description, &vector, 1, r.rdx, true);
+        return transfer_temporary(thread, *description, &vector, 1, r.rdx, true);
     size_t written = 0;
     while (written < r.rdx) {
         size_t chunk = r.rdx - written;
@@ -152,7 +152,7 @@ static long write_vector(Thread_state &thread, Registers const &r)
     if (description->object->pipe)
         return transfer_pipe(thread, *description, vectors.data(), r.rdx, total, true);
     if (description->object->temporary)
-        return transfer_temporary(*description, vectors.data(), r.rdx, total, true);
+        return transfer_temporary(thread, *description, vectors.data(), r.rdx, total, true);
     long written = 0;
     for (uint64_t i = 0; i < r.rdx; ++i) {
         auto const &vector = vectors[i];
@@ -360,7 +360,7 @@ bool try_read_time(Thread_state &thread, Registers &r)
     // 禁止された呼出しの処理は通常のdispatch_syscallに一元化する。
     if ((r.rax != 228 && r.rax != 96) || overrides[r.rax].call
         || !__atomic_load_n(&thread.time_entry_enabled, __ATOMIC_ACQUIRE)
-        || thread.execution.page_fault || (thread.filter && !permits(*thread.filter, r)))
+        || thread.execution.fault_signal || (thread.filter && !permits(*thread.filter, r)))
         return false;
     auto &space = *thread.process->address_space;
     ++thread.counters.calls;
@@ -408,8 +408,31 @@ static long control_call(Thread_state &thread, Registers &r)
     case 149: // mlock
     case 150: // munlock
         return lock_memory(thread, r, r.rax == 149);
+    case 302: // prlimit64
+        if (r.rsi != 7) return -ENOSYS;
+        if (r.rdi && r.rdi != thread.process->pid) return -ESRCH;
+        [[fallthrough]];
     case 160: // setrlimit
     case 97: { // getrlimit
+        if (r.rax == 302 || r.rdi == 7) {
+            auto &process = *thread.process;
+            uint64_t previous[] = {thread.files->limit, process.nofile_hard};
+            auto input = r.rax == 302 ? r.rdx : r.rax == 160 ? r.rsi : 0;
+            auto output = r.rax == 302 ? r.r10 : r.rax == 97 ? r.rsi : 0;
+            if (r.rax != 302 && !r.rsi) return -EFAULT;
+            Guest_access access(space);
+            if (input) {
+                uint64_t next[2];
+                if (!access.copy_in(next, input, sizeof(next))) return -EFAULT;
+                if (next[0] > next[1]) return -EINVAL;
+                if (next[1] > process.nofile_hard) return -EPERM;
+                process.nofile_hard = next[1];
+                for (auto peer : process.threads)
+                    if (peer->files) peer->files->limit = next[0];
+            }
+            if (output && !access.copy_out(output, previous, sizeof(previous))) return -EFAULT;
+            return 0;
+        }
         if (r.rdi == 8 || r.rdi == 13) { // RLIMIT_MEMLOCK / RLIMIT_NICE
             auto &limits = r.rdi == 8 ? thread.process->memlock : thread.process->nice_limit;
             if (r.rax == 160) {
@@ -432,7 +455,6 @@ static long control_call(Thread_state &thread, Registers &r)
         case 2: limit = UINT64_MAX; break; // RLIMIT_DATA に独立した上限はない
         case 6: limit = UINT64_MAX; break; // RLIMIT_NPROC の UID 別制限は設けていない
         case 3: limit = space.info.stack_limit; break;
-        case 7: limit = thread.files->limit; break;
         default: return -EINVAL;
         }
         uint64_t limits[] = {limit, limit};
@@ -485,7 +507,7 @@ static long control_call(Thread_state &thread, Registers &r)
     case 77: // ftruncate
         return truncate_memfd(thread, r);
     case 18: { // pwrite64
-        auto file = thread.files->get(uint32_t(r.rdi));
+        auto file = thread.files->share(uint32_t(r.rdi));
         if (!file)
             return -EBADF;
         if (file->object->kind == File_object::Kind::Eventfd)
@@ -767,6 +789,8 @@ long linux_syscall(Thread_state &thread, Registers &r)
         default: return -EINVAL;
         }
     case 110: // getppid
+        // CLONE_VM では同一 Task の親が並行して養子縁組を行う。
+        if (thread.process->parent_record) enter_state(State_domain::Process);
         return parent_pid(*thread.process);
     case 16: { // ioctl
         ++counters.ioctls;

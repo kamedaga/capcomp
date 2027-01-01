@@ -1,3 +1,4 @@
+#include "../resources.h"
 #include "identity.h"
 #include "socket_namespace.h"
 #include "epoll.h"
@@ -14,7 +15,6 @@
 
 namespace Capcomp {
 namespace {
-constexpr size_t Max_queue = 16;
 constexpr uint64_t Wait_for_space = 0x100;
 constexpr unsigned Msg_dontwait = 0x40, Msg_trunc = 0x20, Msg_waitall = 0x100, Msg_nosignal = 0x4000;
 std::vector<std::weak_ptr<Unix_socket>> endpoints;
@@ -108,15 +108,13 @@ long ipc_result(l4_msgtag_t tag)
     return l4_msgtag_words(tag) ? static_cast<long>(l4_utcb_mr()->mr[0]) : -EIO;
 }
 
-std::shared_ptr<Socket_pair> connection(unsigned type, uint32_t owner, std::shared_ptr<Process_family> family)
+std::shared_ptr<Socket_pair> connection(unsigned type, uint32_t owner)
 {
     auto pair = std::make_shared<Socket_pair>();
     pair->id = allocate_socket_id();
     pair->type = type;
     pair->owner_id = owner;
     pair->event.owner_id = owner;
-    pair->event.slots = Connection_waiters;
-    pair->family = std::move(family);
     return pair;
 }
 
@@ -124,8 +122,6 @@ long queue_waiter(Unix_socket &endpoint, Transfer_caps &caps, size_t index, bool
 {
     if (!wait)
         return -EAGAIN;
-    if (endpoint.waiters.size() >= 32)
-        return -ENOBUFS;
     endpoint.waiters.emplace_back(L4::Cap<L4::Semaphore>(caps[index].release().cap()));
     return -EAGAIN;
 }
@@ -142,19 +138,17 @@ long incoming_connection(Unix_socket &endpoint, l4_msgtag_t tag, l4_umword_t con
         return -EINVAL;
     if (endpoint.pending.size() >= endpoint.backlog)
         return queue_waiter(endpoint, caps, 3, words[0] & Wait_for_space);
-    auto pair = connection(endpoint.type, 2, endpoint.family);
+    auto pair = connection(endpoint.type, 2);
     pair->page.cap = L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(caps[0].release().cap()));
     pair->event.page.cap = L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(caps[1].release().cap()));
     pair->routes.push_back({1, L4Re::Util::Unique_cap<L4::Ipc_gate>(L4::Cap<L4::Ipc_gate>(caps[2].release().cap()))});
-    for (size_t i = 0; i < Connection_waiters; ++i)
-        pair->event.semaphores[i] = L4Re::Util::Unique_cap<L4::Semaphore>(L4::Cap<L4::Semaphore>(caps[3+i].release().cap()));
-    if (pair->page.attach(Socket_pair::Bytes, L4Re::Rm::F::RW) < 0
+    for (size_t i = 0; i < Futex_cap_count; ++i)
+        pair->event.notifications[i] = std::move(caps[3+i]);
+    if (pair->page.attach_records() < 0
         || pair->event.page.attach(Page_size, L4Re::Rm::F::RW) < 0)
         return -EIO;
-    Readiness_caps irqs;
-    for (size_t i = 0; i < irqs.size(); ++i)
-        irqs[i] = L4Re::Util::Unique_cap<L4::Irq>(L4::Cap<L4::Irq>(caps[3+Connection_waiters+i].release().cap()));
-    pair->readiness.restore(pair->state().readiness, std::move(irqs));
+    Shared_directory names{L4::Cap<L4Re::Namespace>(caps[3 + Futex_cap_count].release().cap())};
+    pair->readiness.restore(pair->state().readiness, std::move(names));
     long result = ensure_socket_gate(*pair);
     if (result < 0)
         return -ENOMEM;
@@ -178,12 +172,12 @@ long incoming_connection(Unix_socket &endpoint, l4_msgtag_t tag, l4_umword_t con
     return 0;
 }
 
-long incoming_datagram(Unix_socket &endpoint, l4_msgtag_t tag, l4_umword_t const *words, Transfer_caps &caps)
+long incoming_datagram(Unix_socket &endpoint, size_t count, size_t items,
+                       l4_umword_t const *words, Transfer_caps &caps)
 {
     if (endpoint.type != Socket_dgram)
         return -EPROTOTYPE;
-    unsigned count = l4_msgtag_words(tag), items = l4_msgtag_items(tag);
-    if (count < 3 || uint32_t(words[0]) > Socket_pair::Capacity || (words[1] & ~Wait_for_space) > Max_transferred_fds)
+    if (count < 3 || uint32_t(words[0]) > Socket_pair::Buffer_range || (words[1] & ~Wait_for_space) > Max_transferred_fds)
         return -EINVAL;
     size_t size = uint32_t(words[0]), rights_count = words[1] & ~Wait_for_space;
     bool wait = words[1] & Wait_for_space;
@@ -204,12 +198,13 @@ long incoming_datagram(Unix_socket &endpoint, l4_msgtag_t tag, l4_umword_t const
         return -EINVAL;
     if (!endpoint.peer.empty() && endpoint.peer.key() != packet.source.key())
         return -EPERM;
-    if (endpoint.datagrams.size() >= Max_queue || endpoint.queued_bytes + size > Max_queue * Socket_pair::Capacity)
+    if (!endpoint.datagrams.empty()
+        && endpoint.queued_bytes + size + sizeof(packet) > endpoint.receive_buffer)
         return queue_waiter(endpoint, caps, items - 1, wait);
     if (mapped) {
         Local_dataspace data;
         data.cap = L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(caps[0].release().cap()));
-        if (size && data.attach(Page_size, L4Re::Rm::F::R) < 0)
+        if (size && data.attach((size + Page_size - 1) & ~(Page_size - 1), L4Re::Rm::F::R) < 0)
             return -EIO;
         if (size)
             packet.data.assign(data.data, data.data + size);
@@ -217,11 +212,11 @@ long incoming_datagram(Unix_socket &endpoint, l4_msgtag_t tag, l4_umword_t const
         auto data = reinterpret_cast<unsigned char const *>(words + address_end);
         packet.data.assign(data, data + size);
     }
-    long result = decode_fds(words + 2, rights_count, caps, mapped ? 1 : 0, nullptr, packet.rights,
+    long result = decode_fds(words + 2, rights_count, caps, mapped ? 1 : 0, packet.rights,
                              Fd_transport::Independent);
     if (result < 0)
         return result;
-    endpoint.queued_bytes += size;
+    endpoint.queued_bytes += size + sizeof(packet);
     endpoint.datagrams.push_back(std::move(packet));
     endpoint.readiness.notify(Ready_read);
     endpoint.incoming.notify();
@@ -306,6 +301,13 @@ long write_unix_address(Address_space const &space, uintptr_t pointer, size_t ca
     return 0;
 }
 
+long receive_datagram(uint64_t id, std::vector<l4_umword_t> const &words, Transfer_caps &caps)
+{
+    auto endpoint = find_endpoint(id);
+    if (!endpoint) return -ECONNREFUSED;
+    return incoming_datagram(*endpoint, words.size(), caps.size(), words.data(), caps);
+}
+
 long named_socket_ipc(uint64_t id, l4_msgtag_t tag, l4_umword_t const *words, Transfer_caps &caps,
                       L4::Cap<L4::Ipc_gate> &reply)
 {
@@ -317,7 +319,7 @@ long named_socket_ipc(uint64_t id, l4_msgtag_t tag, l4_umword_t const *words, Tr
     if (l4_msgtag_label(tag) == Connect_protocol)
         return incoming_connection(*endpoint, tag, words, caps, reply);
     if (l4_msgtag_label(tag) == Datagram_protocol)
-        return incoming_datagram(*endpoint, tag, words, caps);
+        return incoming_datagram(*endpoint, l4_msgtag_words(tag), l4_msgtag_items(tag), words, caps);
     return -EINVAL;
 }
 
@@ -330,12 +332,31 @@ long unix_socket_option(Thread_state &thread, Registers const &r)
         return -ENOTSOCK;
     auto endpoint = file->object->unix_socket;
     auto pair = file->object->socket;
-    if (r.rsi != 1 || (!endpoint && (!pair || (r.rdx != 16 && r.rdx != 3))))
+    if (r.rsi != 1 || (!endpoint && (!pair || (r.rdx != 16 && r.rdx != 3 && r.rdx != 7 && r.rdx != 8))))
         return -ENOPROTOOPT;
     auto type = endpoint ? endpoint->type : pair->type;
     unsigned side = file->object->socket_side;
     auto &space = *thread.process->address_space;
     if (r.rax == 54) {
+        if (r.rdx == 7 || r.rdx == 8) {
+            int value;
+            if (r.r8 < sizeof(value)) return -EINVAL;
+            if (!Guest_access(space).load(r.r10, value)) return -EFAULT;
+            auto bytes = std::clamp<size_t>(2UL * unsigned(value), Page_size, Socket_pair::Buffer_range);
+            if (r.rdx == 7) {
+                if (endpoint) endpoint->send_buffer = bytes;
+                if (pair) {
+                    __atomic_store_n(&pair->state().rings[side].send_buffer, uint32_t(bytes), __ATOMIC_RELAXED);
+                    pair->notify();
+                }
+            } else if (endpoint) {
+                endpoint->receive_buffer = bytes;
+                endpoint->notify_waiters();
+            } else {
+                __atomic_store_n(&pair->state().receive_buffer[side], uint32_t(bytes), __ATOMIC_RELAXED);
+            }
+            return 0;
+        }
         if ((r.rdx == 20 || r.rdx == 21) && endpoint->type != Socket_dgram) {
             int64_t time[2];
             if (r.r8 < sizeof(time))
@@ -370,6 +391,14 @@ long unix_socket_option(Thread_state &thread, Registers const &r)
     void const *data = values;
     uint32_t size = sizeof(int);
     switch (r.rdx) {
+    case 7:
+        values[0] = pair ? pair->state().rings[side].capacity() : endpoint->send_buffer;
+        break;
+    case 8:
+        values[0] = endpoint ? endpoint->receive_buffer
+                             : __atomic_load_n(&pair->state().receive_buffer[side], __ATOMIC_RELAXED);
+        if (!values[0]) values[0] = Socket_pair::Default_buffer;
+        break;
     case 3: values[0] = type; break; // SO_TYPE
     case 16: // SO_PASSCRED
         values[0] = endpoint ? endpoint->passcred
@@ -429,7 +458,7 @@ long create_unix_socket(Thread_state &thread, Registers const &r)
     return fd;
 }
 
-long publish_socket(Thread_state &thread, std::shared_ptr<Unix_socket> const &endpoint,
+long publish_socket(Thread_state &, std::shared_ptr<Unix_socket> const &endpoint,
                     Unix_address address, L4::Cap<L4Re::Namespace> names)
 {
     if (!names.is_valid()) names = socket_namespace();
@@ -447,7 +476,6 @@ long publish_socket(Thread_state &thread, std::shared_ptr<Unix_socket> const &en
     }
     endpoint->address = std::move(address);
     endpoint->names = names;
-    endpoint->family = thread.process->family;
     endpoints.erase(std::remove_if(endpoints.begin(), endpoints.end(), [](auto const &entry) { return entry.expired(); }), endpoints.end());
     endpoints.push_back(endpoint);
     return 0;
@@ -482,7 +510,7 @@ long listen_unix_socket(Thread_state &thread, Registers const &r)
         return -EINVAL;
     if (endpoint->type == Socket_dgram)
         return -EOPNOTSUPP;
-    endpoint->backlog = std::min<size_t>(Max_queue, std::max<int32_t>(1, r.rsi));
+    endpoint->backlog = std::max<int32_t>(1, r.rsi);
     endpoint->listening = true;
     return 0;
 }
@@ -552,13 +580,11 @@ long connect_peer(Thread_state &thread, std::shared_ptr<File_description> const 
     auto memory = thread.process->address_space->memory;
     if (!memory.is_valid())
         return -EACCES;
-    result = ensure_family(*thread.process);
-    if (result < 0)
-        return result;
-    auto pair = connection(endpoint->type, 1, thread.process->family);
-    if (pair->page.allocate(Socket_pair::Bytes, memory) < 0 || pair->event.page.allocate(Page_size, memory) < 0
-        || pair->event.prepare(Connection_waiters) < 0 || ensure_socket_gate(*pair) < 0)
+    auto pair = connection(endpoint->type, 1);
+    if (pair->create_storage(memory) < 0
+        || pair->event.prepare() < 0 || ensure_socket_gate(*pair) < 0)
         return -ENOMEM;
+    pair->state().rings[0].send_buffer = endpoint->send_buffer;
     pair->readiness.attach(pair->state().readiness);
     result = pair->readiness.prepare();
     if (result < 0)
@@ -584,10 +610,9 @@ long connect_peer(Thread_state &thread, std::shared_ptr<File_description> const 
         add_cap(words, tag, pair->page.cap.get(), L4_CAP_FPAGE_RW);
         add_cap(words, tag, pair->event.page.cap.get(), L4_CAP_FPAGE_RW);
         add_cap(words, tag, pair->local_gate.get(), L4_CAP_FPAGE_RS);
-        for (size_t i = 0; i < Connection_waiters; ++i)
-            add_cap(words, tag, pair->event.semaphores[i].get(), L4_CAP_FPAGE_RWS);
-        for (auto const &irq : pair->readiness.capabilities())
-            add_cap(words, tag, irq.get(), L4_CAP_FPAGE_RS);
+        for (size_t i = 0; i < Futex_cap_count; ++i)
+            add_cap(words, tag, pair->event.notifications[i].get(), L4_CAP_FPAGE_RWS);
+        add_cap(words, tag, pair->readiness.directory(), L4_CAP_FPAGE_RWS);
         auto br = l4_utcb_br();
         br->bdr = 0;
         br->br[0] = reply.get().cap() | L4_RCV_ITEM_SINGLE_CAP;
@@ -601,7 +626,7 @@ long connect_peer(Thread_state &thread, std::shared_ptr<File_description> const 
                 result = -EIO;
             break;
         }
-        result = wait_native_notification(thread, pair->event.semaphores[0].get());
+        result = wait_native_notification(thread, pair->event.first());
         if (result < 0)
             break;
     }
@@ -719,7 +744,7 @@ long named_socket_io(Thread_state &thread, File_description &file, Io_vector con
     if (!endpoint || endpoint->type != Socket_dgram)
         return -ENOTCONN;
     if (write) {
-        if (total > Socket_pair::Capacity)
+        if (total > endpoint->send_buffer)
             return -EMSGSIZE;
         L4Re::Util::Unique_cap<L4::Ipc_gate> target;
         auto connected = endpoint->destination;
@@ -739,8 +764,9 @@ long named_socket_io(Thread_state &thread, File_description &file, Io_vector con
         size_t header_words = 3 + Fd_words * files.size() + (address.bytes.size() + 7) / 8;
         size_t caps = fd_cap_count(files);
         bool mapped = header_words + (total + 7) / 8 + 2 * caps + 2 > L4_UTCB_GENERIC_DATA_SIZE;
-        if (caps + mapped + 1 > Max_transfer_caps || header_words + 2 * (caps + mapped + 1) > L4_UTCB_GENERIC_DATA_SIZE)
-            return -EMSGSIZE;
+        bool large = caps + mapped + 1 > Max_transfer_caps
+            || header_words + 2 * (caps + mapped + 1) > L4_UTCB_GENERIC_DATA_SIZE;
+        if (large) mapped = true;
         long prepared = prepare_fd_transfer(files, memory, Fd_transport::Independent);
         if (prepared < 0)
             return prepared;
@@ -751,7 +777,7 @@ long named_socket_io(Thread_state &thread, File_description &file, Io_vector con
             if (!memory.is_valid())
                 return -EACCES;
             data = std::make_unique<Local_dataspace>();
-            if (data->allocate(Page_size, memory) < 0)
+            if (data->allocate(std::max(Page_size, (total + Page_size - 1) & ~(Page_size - 1)), memory) < 0)
                 return -ENOMEM;
         }
         auto payload = mapped ? data->data : inline_data;
@@ -765,8 +791,9 @@ long named_socket_io(Thread_state &thread, File_description &file, Io_vector con
             && !(__atomic_load_n(&file.status_flags(), __ATOMIC_RELAXED) & O_NONBLOCK);
         L4Re::Util::Unique_cap<L4::Semaphore> waiter;
         for (;;) {
-            unlock_state();
-            auto words = l4_utcb_mr()->mr;
+            std::vector<l4_umword_t> packet;
+            if (large) packet.resize(header_words + 2 * (caps + 2));
+            auto words = large ? packet.data() : l4_utcb_mr()->mr;
             words[0] = (uint64_t(thread.process->pid) << 32) | total;
             words[1] = files.size() | (waiter.is_valid() ? Wait_for_space : 0);
             encode_fds(words + 2, files);
@@ -776,21 +803,37 @@ long named_socket_io(Thread_state &thread, File_description &file, Io_vector con
                 std::memcpy(words + end, inline_data, count * sizeof(l4_umword_t));
                 end += count;
             }
-            auto tag = l4_msgtag(Datagram_protocol, end, 0, 0);
-            if (mapped)
-                add_cap(words, tag, data->cap.get(), L4_CAP_FPAGE_R);
-            append_fd_caps(words, tag, files);
-            if (waiter.is_valid())
-                add_cap(words, tag, waiter.get(), L4_CAP_FPAGE_RWS);
-            tag = l4_ipc_call(gate.cap(), l4_utcb(), tag,
-                              l4_timeout(l4_timeout_from_us(1000000), l4_timeout_from_us(1000000)));
-            long result = ipc_result(tag);
+            long result;
+            if (large) {
+                auto items = words + end;
+                items[1] = data->cap.get().fpage(L4_CAP_FPAGE_R).raw;
+                write_fd_caps(items + 2, files);
+                if (waiter.is_valid())
+                    items[2 * caps + 3] = waiter.get().fpage(L4_CAP_FPAGE_RWS).raw;
+                unlock_state();
+                result = Rights_packet::send(gate, Datagram_protocol, memory, words, end,
+                                             1 + caps + waiter.is_valid());
+            } else {
+                auto tag = l4_msgtag(Datagram_protocol, end, 0, 0);
+                if (mapped) add_cap(words, tag, data->cap.get(), L4_CAP_FPAGE_R);
+                append_fd_caps(words, tag, files);
+                if (waiter.is_valid()) add_cap(words, tag, waiter.get(), L4_CAP_FPAGE_RWS);
+                // unlock_state 自身が IPC を行えるため、UTCB の内容を退避する。
+                size_t n = end + 2 * l4_msgtag_items(tag);
+                l4_umword_t saved[L4_UTCB_GENERIC_DATA_SIZE];
+                std::copy_n(words, n, saved);
+                unlock_state();
+                std::copy_n(saved, n, words);
+                tag = l4_ipc_call(gate.cap(), l4_utcb(), tag,
+                                  l4_timeout(l4_timeout_from_us(1000000), l4_timeout_from_us(1000000)));
+                result = ipc_result(tag);
+            }
             lock_state();
             if (result != -EAGAIN || !blocking)
                 return result < 0 ? result : static_cast<long>(total);
             if (!waiter.is_valid()) {
                 waiter = L4Re::Util::make_unique_cap<L4::Semaphore>();
-                if (!waiter.is_valid() || l4_error(L4Re::Env::env()->factory()->create(waiter.get())) < 0)
+                if (!waiter.is_valid() || l4_error(resource_caps().kernel->create(waiter.get())) < 0)
                     return -ENOMEM;
                 // 枠が既に空いている場合もあるので、待機capを添えて登録し直す。
                 continue;
@@ -827,7 +870,7 @@ long named_socket_io(Thread_state &thread, File_description &file, Io_vector con
     if (output_flags)
         *output_flags = bytes < packet.data.size() ? Msg_trunc : 0;
     size_t result = flags & Msg_trunc ? packet.data.size() : bytes;
-    endpoint->queued_bytes -= packet.data.size();
+    endpoint->queued_bytes -= packet.data.size() + sizeof(packet);
     endpoint->datagrams.pop_front();
     endpoint->readiness.notify(0);
     endpoint->notify_waiters();

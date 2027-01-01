@@ -1,3 +1,4 @@
+#include "resources.h"
 #include "capabilities.h"
 #include "guest.h"
 #include <l4/re/env>
@@ -85,8 +86,8 @@ void describe_initial_capabilities()
     describe_cap("rm", env->rm().cap(), "env");
     describe_cap("itas", env->itas().cap(), "env");
     describe_cap("parent", env->parent().cap(), "env");
-    describe_cap("mem_alloc", env->mem_alloc().cap(), "env");
-    describe_cap("factory", env->factory().cap(), "env");
+    describe_cap("mem_alloc", resource_caps().startup.cap(), "env");
+    describe_cap("factory", resource_caps().kernel.cap(), "env");
     describe_cap("scheduler", env->scheduler().cap(), "env");
     describe_cap("log", env->log().cap(), "env");
     describe_cap("dbg_events", env->dbg_events().cap(), "env");

@@ -130,11 +130,7 @@ void commit_id_change(Thread_state &thread, Id_change const &change)
         identity.dumpable = false;
     ids = next;
     auto &process = *thread.process;
-    if (process.family) {
-        Family_lock lock(*process.family);
-        if (auto record = find_record(lock.get(), process.pid))
-            (group ? record->gid : record->uid) = next;
-    }
+    if (process.process_index) publish_identity(process, group);
 }
 
 long identity_call(Thread_state &thread, Registers const &r)

@@ -53,8 +53,8 @@ public:
     long reserve();
     long try_create(L4::Cap<L4Re::Mem_alloc> allocator, bool reserve_address = true);
     long try_publish();
-    L4::Cap<L4Re::Dataspace> dataspace() const { return _dataspace; }
-    long import(L4::Cap<L4Re::Dataspace> dataspace);
+    L4::Cap<L4Re::Dataspace> dataspace() const { return _dataspace.get(); }
+    long import(L4Re::Util::Unique_cap<L4Re::Dataspace> dataspace);
     uintptr_t address;
     size_t size;
     unsigned elf_flags;
@@ -62,7 +62,7 @@ public:
     unsigned char *alias = nullptr;
 private:
     long attach_visible(bool lazy = false);
-    L4::Cap<L4Re::Dataspace> _dataspace;
+    L4Re::Util::Unique_cap<L4Re::Dataspace> _dataspace;
     bool _reserved = false;
     bool _attached = false;
 };
@@ -107,9 +107,14 @@ struct File_object {
     // ディレクトリの相対参照と、unlink 後も開いている RAM ファイルの名前。
     std::string path;
     std::shared_ptr<Ram_attributes> ram_attrs;
-    L4::Cap<L4Re::Dataspace> dataspace;
+    L4Re::Util::Unique_cap<L4Re::Dataspace> dataspace;
     L4::Cap<L4::Vcon> console;
-    bool owns_console = false;
+    L4Re::Util::Unique_cap<L4::Vcon> owned_console;
+    void own_console(L4Re::Util::Unique_cap<L4::Vcon> cap)
+    {
+        owned_console = std::move(cap);
+        console = owned_console.get();
+    }
     unsigned char *data = nullptr;
     size_t size = 0;
     uint64_t inode = 0;

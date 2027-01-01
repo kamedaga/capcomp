@@ -16,13 +16,11 @@ namespace Capcomp {
 namespace {
 constexpr int64_t Nanoseconds_per_second = 1000000000;
 constexpr int64_t Nanoseconds_per_millisecond = 1000000;
-constexpr size_t Max_poll_fds = 1024;
 constexpr unsigned Poll_readable = 1;
 constexpr unsigned Poll_writable = 4;
 constexpr unsigned Poll_error = 8;
 constexpr unsigned Poll_hangup = 16;
 constexpr unsigned Poll_invalid = 32;
-constexpr unsigned Canonical_input = 2;
 constexpr unsigned Clock_nanosleep = 230;
 constexpr uint64_t Absolute_time = 1;
 
@@ -62,9 +60,7 @@ unsigned poll_events(Thread_state &thread, File_description *description,
     if (file.epoll)
         return epoll_events(*file.epoll, busy);
     if (file.terminal) {
-        Family_lock lock(*thread.process->family);
-        auto &tty = lock.get().terminal;
-        bool readable = (tty.attributes.local & Canonical_input ? tty.ready : tty.used) || tty.eof;
+        bool readable = thread.process->process_index->events().terminal_readable();
         return (readable ? Poll_readable : 0) | Poll_writable;
     }
     if (file.kind == File_object::Kind::Regular || file.kind == File_object::Kind::Memfd || file.temporary)
@@ -77,11 +73,11 @@ unsigned poll_events(Thread_state &thread, File_description *description,
 
 static long poll_until(Thread_state &thread, Registers const &r, int64_t deadline)
 {
-    if (r.rsi > Max_poll_fds)
+    if (r.rsi > thread.files->limit)
         return -EINVAL;
     auto &space = *thread.process->address_space;
     size_t size = r.rsi * sizeof(Poll_fd);
-    std::array<Poll_fd, Max_poll_fds> fds;
+    std::vector<Poll_fd> fds(r.rsi);
     if (size && (!space.writable(r.rdi, size) || !Guest_access(space).copy_in(fds.data(), r.rdi, size)))
         return -EFAULT;
 
@@ -110,6 +106,8 @@ static long poll_until(Thread_state &thread, Registers const &r, int64_t deadlin
                 needs_global = true;
             unsigned events = poll_events(thread, file, busy);
             if (busy) break;
+            if (events & Ready_retry)
+                wake = std::min(wake, now_ns(CLOCK_MONOTONIC) + Nanoseconds_per_millisecond);
             fd.returned = events & (uint16_t(fd.events) | Poll_error | Poll_hangup | Poll_invalid);
             if (fd.returned)
                 ++ready;

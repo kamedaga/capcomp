@@ -5,6 +5,10 @@
 #include <stdint.h>
 #include <time.h>
 #include <sys/time.h>
+#include <poll.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <dirent.h>
 #include <sys/resource.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -154,6 +158,39 @@ static void check_clock_filter(void)
     puts("PASS: Clock calls respect seccomp.");
 }
 
+static void check_job_membership(void)
+{
+    pid_t group = getpgrp(), session = getsid(0);
+    require(group > 0 && session > 0, "initial job");
+    pid_t leader = fork();
+    require(leader >= 0, "fork pipeline leader");
+    if (!leader) {
+        require(getpgrp() == group && getsid(0) == session, "inherit job");
+        require(!setpgid(0, 0) && getpgrp() == getpid(), "create group");
+        require(setsid() == -1 && errno == EPERM, "group leader cannot create a session");
+        _exit(0);
+    }
+    siginfo_t info = {0};
+    require(!waitid(P_PID, leader, &info, WEXITED | WNOWAIT)
+            && info.si_code == CLD_EXITED && !info.si_status, "unreaped pipeline leader");
+    require(getpgid(leader) == leader && getsid(leader) == session, "query unreaped job");
+    pid_t member = fork();
+    require(member >= 0, "fork pipeline member");
+    if (!member) {
+        require(!setpgid(0, leader) && getpgrp() == leader, "join unreaped group");
+        require(setsid() == getpid() && getsid(0) == getpid() && getpgrp() == getpid(), "create session");
+        require(setpgid(0, group) == -1 && errno == EPERM, "session leader cannot rejoin parent");
+        require(open("/dev/tty", O_RDWR) == -1 && errno == ENXIO, "no controlling terminal");
+        _exit(0);
+    }
+    int status;
+    require(waitpid(member, &status, 0) == member && status == 0, "reap session leader");
+    require(waitpid(leader, &status, 0) == leader && status == 0, "reap pipeline leader");
+    require(getpgid(leader) == -1 && errno == ESRCH, "retire group");
+    require(getpgrp() == group && getsid(0) == session, "parent job unchanged");
+    puts("PASS: Job inheritance, short-lived pipeline leader and session isolation.");
+}
+
 static void check_pending_stop(void)
 {
     pid_t child = fork();
@@ -184,6 +221,121 @@ static void check_pending_stop(void)
     puts("PASS: Repeated delivery of a blocked stop signal after unmasking.");
 }
 
+static void check_fd_exhaustion(void)
+{
+    enum { Limit = 32 };
+    struct rlimit saved;
+    require(!syscall(SYS_getrlimit, RLIMIT_NOFILE, &saved), "save nofile");
+    struct rlimit low = {Limit, saved.rlim_max};
+    require(!syscall(SYS_setrlimit, RLIMIT_NOFILE, &low), "lower nofile");
+
+    int pair[2], pipefd[2], held[Limit];
+    require(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair), "rights pair");
+    require(!pipe2(pipefd, O_NONBLOCK), "rights pipe");
+    unsigned n = 0;
+    while (n < Limit && (held[n] = dup(pipefd[0])) >= 0) ++n;
+    require(n > 1 && n < Limit && errno == EMFILE, "full table");
+    require(epoll_create1(0) < 0 && errno == EMFILE, "epoll at limit");
+    int hole = held[--n];
+    require(!close(hole), "make one slot");
+    int ends[2] = {-1, -1};
+    require(pipe(ends) < 0 && errno == EMFILE, "pipe needs two slots");
+    require(socketpair(AF_UNIX, SOCK_STREAM, 0, ends) < 0 && errno == EMFILE,
+            "socketpair needs two slots");
+
+    // One slot remains. Only the first right can be delivered. The discarded
+    // writer must not keep the pipe open after the original writer closes.
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(pipefd))]; } control = {0};
+    char byte = 'x';
+    struct iovec io = {&byte, 1};
+    struct msghdr msg = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = control.bytes,
+                         .msg_controllen = sizeof(control.bytes)};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(pipefd));
+    memcpy(CMSG_DATA(c), pipefd, sizeof(pipefd));
+    require(sendmsg(pair[0], &msg, 0) == 1 && !close(pipefd[1]), "queue pipe rights");
+    require(dup2(pipefd[0], pipefd[1]) == pipefd[1], "occupy former writer");
+    memset(control.bytes, 0, sizeof(control.bytes));
+    require(recvmsg(pair[1], &msg, MSG_CMSG_CLOEXEC) == 1 && (msg.msg_flags & MSG_CTRUNC),
+            "partial rights at limit");
+    require(c->cmsg_len == CMSG_LEN(sizeof(int)) && c->cmsg_type == SCM_RIGHTS, "one right");
+    int received;
+    memcpy(&received, CMSG_DATA(c), sizeof(received));
+    require(received == hole && fcntl(received, F_GETFD) == FD_CLOEXEC, "reuse only slot");
+    require(read(received, &byte, 1) == 0, "discarded writer released");
+    require(!close(received) && !close(held[--n]), "free two slots");
+    require(!pipe(ends) && !close(ends[0]) && !close(ends[1]), "pipe recovery");
+    require(!socketpair(AF_UNIX, SOCK_STREAM, 0, ends) && !close(ends[0]) && !close(ends[1]),
+            "socket recovery");
+    while (n) require(!close(held[--n]), "release held fd");
+    for (int i = 0; i < 2; ++i) require(!close(pair[i]) && !close(pipefd[i]), "close ends");
+    require(!syscall(SYS_setrlimit, RLIMIT_NOFILE, &saved), "restore nofile");
+    puts("PASS: descriptor exhaustion, truncated rights and reuse.");
+}
+
+static void check_descriptor_limits(void)
+{
+    enum { High = 65536, Count = 1100 };
+    struct rlimit original;
+    require(!syscall(SYS_getrlimit, RLIMIT_NOFILE, &original), "get descriptor limit");
+    struct rlimit limit = {High + 1, original.rlim_max};
+    require(!syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &limit, NULL), "raise soft descriptor limit");
+    int p[2];
+    require(!pipe(p) && dup2(p[1], High) == High, "sparse descriptor");
+    struct pollfd *fds = calloc(Count + 1, sizeof(*fds));
+    require(fds != NULL, "allocate poll input");
+    for (int i = 0; i < Count; ++i) {
+        fds[i].fd = dup(p[0]);
+        require(fds[i].fd >= 0, "duplicate for directory");
+    }
+    fds[Count - 1].events = POLLIN;
+    int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+    require(dir >= 0, "open large fd directory");
+    limit.rlim_cur = Count;
+    require(!syscall(SYS_setrlimit, RLIMIT_NOFILE, &limit), "reduce soft descriptor limit");
+    require(poll(fds, Count + 1, 0) == -1 && errno == EINVAL, "poll respects soft limit");
+    pid_t child = fork();
+    require(child >= 0, "fork large descriptor directory");
+    if (!child) {
+        DIR *directory = fdopendir(dir);
+        require(directory != NULL, "open inherited directory");
+        int found = 0;
+        struct dirent *entry;
+        while ((entry = readdir(directory)))
+            if (!strcmp(entry->d_name, "65536")) found = 1;
+        require(found && !closedir(directory), "read high descriptor from directory");
+        require(write(High, "x", 1) == 1, "inherit descriptor above limit");
+        _exit(0);
+    }
+    int status;
+    require(waitpid(child, &status, 0) == child && !status, "high descriptor child");
+    require(poll(fds, Count, 0) == 1 && (fds[Count - 1].revents & POLLIN), "large poll");
+    limit.rlim_cur = High + 1;
+    require(!syscall(SYS_setrlimit, RLIMIT_NOFILE, &limit), "raise limit for epoll");
+    int ep = epoll_create1(0);
+    require(ep >= 0, "create large epoll");
+    for (int i = 0; i < Count; ++i) {
+        struct epoll_event event = {.events = EPOLLIN, .data.u32 = i};
+        require(!epoll_ctl(ep, EPOLL_CTL_ADD, fds[i].fd, &event), "register duplicate fd");
+    }
+    struct epoll_event *events = calloc(Count, sizeof(*events));
+    require(events && epoll_wait(ep, events, Count, 0) == Count, "large epoll wait");
+    for (int i = 0; i < Count; ++i) {
+        unsigned id = events[i].data.u32;
+        require(id < Count && (events[i].events & EPOLLIN) && fds[id].fd >= 0, "unique epoll event");
+        require(!close(fds[id].fd), "release duplicate");
+        fds[id].fd = -1;
+    }
+    free(events);
+    require(!close(ep), "close large epoll");
+    free(fds);
+    require(!close(High) && !close(p[0]) && !close(p[1]) && !close(dir), "release sparse descriptors");
+    require(!syscall(SYS_setrlimit, RLIMIT_NOFILE, &original), "restore descriptor limit");
+    puts("PASS: Sparse descriptor, soft limit, large poll and directory inheritance.");
+}
+
 static void check_pipes(char const *program)
 {
     int p[2], status;
@@ -191,6 +343,8 @@ static void check_pipes(char const *program)
     require(pipe2(p, O_CLOEXEC | O_NONBLOCK) == 0
             && fcntl(p[0], F_GETFD) == FD_CLOEXEC && fcntl(p[1], F_GETFD) == FD_CLOEXEC,
             "pipe2 flags");
+    require(fcntl(p[0], F_SETPIPE_SZ, 8192) == 8192 && fcntl(p[1], F_GETPIPE_SZ) == 8192,
+            "shared pipe capacity");
     int writer = dup(p[1]);
     require(writer >= 0 && close(p[1]) == 0, "duplicate pipe writer");
     require(read(p[0], bytes, 1) == -1 && errno == EAGAIN, "empty pipe with a duplicated writer is not EOF");
@@ -312,6 +466,194 @@ static void check_concurrent_children(void)
     snprintf(path, sizeof(path), "/proc/%d/status", children[Count - 1]);
     require(open(path, O_RDONLY) == -1 && errno == ENOENT, "reaped child disappears from proc");
     puts("PASS: Concurrent children and process records.");
+}
+
+// 別の親が所有する子を親の兄弟から観察する。停止、終了、回収の順序は pipe で固定する。
+static void check_remote_proc(void)
+{
+    int ready[2], next[2], status;
+    require(!pipe(ready) && !pipe(next), "remote proc pipes");
+    pid_t owner = fork();
+    require(owner >= 0, "fork remote parent");
+    if (!owner) {
+        close(ready[0]);
+        close(next[1]);
+        pid_t pid = fork();
+        require(pid >= 0, "fork remote child");
+        if (!pid) {
+            require(!prctl(PR_SET_NAME, "stopped cousin", 0L, 0L, 0L), "set remote name");
+            require(!kill(getpid(), SIGSTOP), "stop remote child");
+            require(!prctl(PR_SET_NAME, "exited cousin", 0L, 0L, 0L), "update remote name");
+            _exit(32);
+        }
+        require(waitpid(pid, &status, WUNTRACED) == pid && WIFSTOPPED(status), "remote stop");
+        char byte;
+        require(write(ready[1], &pid, sizeof(pid)) == sizeof(pid) && read(next[0], &byte, 1) == 1,
+                "observe remote stop");
+        siginfo_t info = {0};
+        require(!kill(pid, SIGCONT) && !waitid(P_PID, pid, &info, WEXITED | WNOWAIT)
+                && info.si_pid == pid && info.si_status == 32, "remote zombie");
+        require(write(ready[1], "z", 1) == 1 && read(next[0], &byte, 1) == 1, "observe remote zombie");
+        require(waitpid(pid, &status, 0) == pid && WEXITSTATUS(status) == 32, "remote reap");
+        _exit(0);
+    }
+    close(ready[1]);
+    close(next[0]);
+    pid_t observer = fork();
+    require(observer >= 0, "fork observer");
+    if (!observer) {
+        pid_t pid;
+        require(read(ready[0], &pid, sizeof(pid)) == sizeof(pid), "receive remote PID");
+        char path[64], expected[64], buf[1024], byte;
+        snprintf(path, sizeof(path), "/proc/%d/status", pid);
+        snprintf(expected, sizeof(expected), "\nPPid:\t%d\n", owner);
+        for (int i = 0; i < 2; ++i) {
+            if (i) require(read(ready[0], &byte, 1) == 1, "receive remote exit");
+            int fd = open(path, O_RDONLY);
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            require(n > 0 && !close(fd), "open cousin status");
+            buf[n] = 0;
+            require(strstr(buf, expected) && strstr(buf, i ? "State:\tZ" : "State:\tT"), "remote PPid and state");
+            const char *comm = i ? "exited cousin\n" : "stopped cousin\n";
+            require(strstr(buf, comm) != NULL, "status reflects current name");
+            char comm_path[64];
+            snprintf(comm_path, sizeof(comm_path), "/proc/%d/comm", pid);
+            fd = open(comm_path, O_RDONLY);
+            n = read(fd, buf, sizeof(buf) - 1);
+            require(n == (ssize_t)strlen(comm) && !memcmp(buf, comm, n) && !close(fd),
+                    "remote comm matches status");
+            require(waitpid(pid, &status, WNOHANG) == -1 && errno == ECHILD, "observer cannot reap");
+            require(write(next[1], "!", 1) == 1, "release remote parent");
+        }
+        require(read(ready[0], &byte, 1) == 0, "remote parent finished");
+        require(open(path, O_RDONLY) == -1 && errno == ENOENT, "remote reap removes proc entry");
+        _exit(0);
+    }
+    close(ready[0]);
+    close(next[1]);
+    require(waitpid(observer, &status, 0) == observer && !status, "reap observer");
+    require(waitpid(owner, &status, 0) == owner && !status, "reap remote parent");
+    puts("PASS: Remote PPid, stopped child, zombie and reap across sibling Tasks.");
+}
+
+struct signal_probe {
+    int report;
+    pid_t parent;
+};
+
+static void expect_sender(int signal, pid_t parent, int code)
+{
+    struct timespec timeout = {5, 0};
+    sigset_t mask;
+    siginfo_t info = {0};
+    sigemptyset(&mask);
+    sigaddset(&mask, signal);
+    require(sigtimedwait(&mask, &info, &timeout) == signal, "receive remote signal");
+    require(info.si_pid == parent && info.si_uid == getuid() && info.si_code == code,
+            "signal identity and origin");
+}
+
+static void *directed_receiver(void *arg)
+{
+    struct signal_probe *probe = arg;
+    pid_t tid = syscall(SYS_gettid);
+    require(write(probe->report, &tid, sizeof(tid)) == sizeof(tid), "report receiver TID");
+    expect_sender(SIGUSR1, probe->parent, SI_TKILL);
+    expect_sender(SIGUSR2, probe->parent, SI_TKILL);
+    return NULL;
+}
+
+static void check_signal_routes(void)
+{
+    int report[2], status;
+    require(!pipe(report), "signal route pipe");
+    sigset_t mask, old;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    sigaddset(&mask, SIGUSR2);
+    require(!sigprocmask(SIG_BLOCK, &mask, &old), "block probe signals");
+    struct signal_probe probe = {report[1], getpid()};
+    pid_t child = fork();
+    require(child >= 0, "fork signal receiver");
+    if (!child) {
+        close(report[0]);
+        require(!setpgid(0, 0), "new receiver process group");
+        pthread_t worker;
+        require(!pthread_create(&worker, NULL, directed_receiver, &probe), "start receiver");
+        require(!pthread_join(worker, NULL), "join receiver");
+        require(write(report[1], "!", 1) == 1, "report retired TID");
+        expect_sender(SIGUSR1, probe.parent, SI_USER);
+        expect_sender(SIGUSR2, probe.parent, SI_USER);
+        _exit(0);
+    }
+    close(report[1]);
+    pid_t tid;
+    char done;
+    require(read(report[0], &tid, sizeof(tid)) == sizeof(tid), "read remote TID");
+    require(!kill(child, 0) && !syscall(SYS_tgkill, child, tid, 0), "signal zero probe");
+    require(syscall(SYS_tgkill, getpid(), tid, 0) < 0 && errno == ESRCH, "reject wrong TGID");
+    require(!syscall(SYS_tgkill, child, tid, SIGUSR1) && !syscall(SYS_tkill, tid, SIGUSR2),
+            "direct signals to remote worker");
+    require(read(report[0], &done, 1) == 1, "await receiver exit");
+    // On native Linux pthread_join can wake before the TID leaves the kernel's lookup table.
+    long probe_result;
+    for (int tries = 0; ; ++tries) {
+        probe_result = syscall(SYS_tkill, tid, 0);
+        if (probe_result || tries == 100) break;
+        usleep(1000);
+    }
+    require(probe_result == -1 && errno == ESRCH, "retired TID disappears");
+    require(!kill(-child, SIGSTOP), "stop receiver group");
+    require(waitpid(-child, &status, WUNTRACED) == child && WIFSTOPPED(status)
+            && WSTOPSIG(status) == SIGSTOP, "observe group stop");
+    require(!kill(child, SIGCONT), "resume receiver");
+    require(waitpid(child, &status, WCONTINUED) == child && WIFCONTINUED(status),
+            "observe receiver resume");
+    require(!kill(child, SIGUSR1) && !kill(-child, SIGUSR2), "PID and process group signals");
+    require(waitpid(child, &status, 0) == child && status == 0, "wait signal receiver");
+    require(kill(child, 0) < 0 && errno == ESRCH, "retired signal gate");
+    require(!sigprocmask(SIG_SETMASK, &old, NULL), "restore probe mask");
+    close(report[0]);
+    puts("PASS: Signal gates, remote thread identity, process groups and retirement.");
+}
+
+static void check_child_lifetime(void)
+{
+    int status;
+    pid_t parent = getpid();
+    pid_t child = fork();
+    require(child >= 0, "fork waitid child");
+    if (!child) _exit(getppid() == parent ? 47 : 99);
+    for (int i = 0; i < 2; ++i) {
+        siginfo_t info = {0};
+        require(!waitid(P_PID, child, &info, WEXITED | WNOWAIT)
+                && info.si_pid == child && info.si_code == CLD_EXITED && info.si_status == 47,
+                "waitid observes the same zombie");
+    }
+    char path[64], buf[512], expected[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", child);
+    int fd = open(path, O_RDONLY);
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    require(n > 0 && !close(fd), "zombie still visible");
+    buf[n] = 0;
+    snprintf(expected, sizeof(expected), ") Z %d ", parent);
+    require(strstr(buf, expected) != NULL, "zombie state and parent");
+    require(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 47,
+            "waitpid after WNOWAIT");
+    require(waitpid(child, &status, WNOHANG) == -1 && errno == ECHILD, "no double reap");
+
+    for (int ignore = 0; ignore < 2; ++ignore) {
+        struct sigaction saved, action = {0};
+        action.sa_handler = ignore ? SIG_IGN : SIG_DFL;
+        action.sa_flags = ignore ? 0 : SA_NOCLDWAIT;
+        require(!sigaction(SIGCHLD, &action, &saved), "install auto reap");
+        child = fork();
+        require(child >= 0, "fork auto reap child");
+        if (!child) _exit(0);
+        require(waitpid(child, &status, 0) == -1 && errno == ECHILD, "automatic child reap");
+        require(!sigaction(SIGCHLD, &saved, NULL), "restore SIGCHLD");
+    }
+    puts("PASS: Child identity, WNOWAIT, single reap and automatic reap.");
 }
 
 static void check_vfork(char const *program)
@@ -527,6 +869,9 @@ int main(int argc, char **argv)
     check_jit();
     puts("PASS: Private JIT pages can be edited and republished.");
     check_concurrent_children();
+    check_child_lifetime();
+    check_remote_proc();
+    check_signal_routes();
     check_threaded_exec(program);
     check_page_permissions();
     void *reserved = mmap(NULL, 4096, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
@@ -547,7 +892,10 @@ int main(int argc, char **argv)
             && cpu.tv_sec >= 0 && cpu.tv_nsec >= 0 && cpu.tv_nsec < 1000000000,
             "thread CPU time");
     check_clock_filter();
+    check_job_membership();
     check_pending_stop();
+    check_fd_exhaustion();
+    check_descriptor_limits();
     check_pipes(program);
     require(prctl(PR_GET_KEEPCAPS, 0L, 0L, 0L, 0L) == 1
             && prctl(PR_SET_KEEPCAPS, 0L, 0L, 0L, 0L) == 0, "parent keepcaps independent");

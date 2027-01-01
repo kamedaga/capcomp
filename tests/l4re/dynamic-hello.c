@@ -275,6 +275,58 @@ static int receive_descriptor(int socket)
     return fd;
 }
 
+// A child inherits one pipe and receives another after fork. Keep an unrelated
+// writer alive while the child exits with a registered shared futex waiter.
+static void check_object_lifetime(void)
+{
+    int pair[2], inherited[2], transferred[2], independent[2], status;
+    uint32_t *words = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    require(words != MAP_FAILED && !pipe(inherited) && !pipe(independent)
+            && !socketpair(AF_UNIX, SOCK_STREAM, 0, pair), "prepare shared object lifetime");
+    pid_t child = fork();
+    require(child >= 0, "fork object owner");
+    if (!child) {
+        close(pair[0]);
+        close(inherited[0]);
+        require(write(pair[1], "!", 1) == 1, "ready to receive endpoints");
+        int writer = receive_descriptor(pair[1]);
+        // Reuse the just-closed reader slot on the same pipe for a new writer in the parent.
+        close(independent[0]);
+        send_descriptor(pair[1], independent[1]);
+        close(independent[1]);
+        int alias = dup(writer);
+        require(alias >= 0 && !close(writer) && write(alias, "p", 1) == 1, "duplicated transferred pipe");
+        require(write(inherited[1], "i", 1) == 1, "write inherited pipe");
+        wait_shared_word(words);
+        _exit(99);
+    }
+    close(pair[1]);
+    close(inherited[1]);
+    char c;
+    require(read(pair[0], &c, 1) == 1 && c == '!' && !pipe(transferred), "create late pipe");
+    send_descriptor(pair[0], transferred[1]);
+    close(transferred[1]);
+    int returned = receive_descriptor(pair[0]);
+    close(independent[1]);
+    require(read(transferred[0], &c, 1) == 1 && c == 'p' && read(inherited[0], &c, 1) == 1 && c == 'i',
+            "both pipe writers live");
+    move_shared_waiter(words, words + 1);
+    require(!kill(child, SIGKILL) && waitpid(child, &status, 0) == child
+            && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "terminate waiting owner");
+    require(syscall(SYS_futex, words + 1, Futex_wake, 1, 0, 0, 0) == 0, "no stale shared waiter");
+    require(!read(transferred[0], &c, 1) && !read(inherited[0], &c, 1) && !read(pair[0], &c, 1),
+            "last owner releases transferred and inherited endpoints");
+    require(write(returned, "a", 1) == 1 && read(independent[0], &c, 1) == 1 && c == 'a',
+            "unrelated writer survives teardown");
+    close(independent[0]);
+    close(returned);
+    close(inherited[0]);
+    close(transferred[0]);
+    close(pair[0]);
+    require(!munmap(words, 4096), "release shared waiter page");
+    puts("PASS: Object lifetime across fork, SCM_RIGHTS and task exit.");
+}
+
 static void check_packet_pairs(void)
 {
     int types[] = {SOCK_DGRAM, SOCK_SEQPACKET};
@@ -287,6 +339,13 @@ static void check_packet_pairs(void)
         require(read(pair[1], &byte, 1) == 1 && byte == 'd', "preserve packet boundary");
         require(send(pair[0], "", 0, 0) == 0 && recv(pair[1], &byte, 1, 0) == 0, "zero-length packet");
         require(recv(pair[1], &byte, 1, 0) == -1 && errno == EAGAIN, "empty packet queue");
+
+        for (int j = 0; j < 120; ++j) {
+            char id = j;
+            require(send(pair[0], &id, 1, 0) == 1, "queue multiple packets");
+        }
+        for (int j = 0; j < 120; ++j)
+            require(recv(pair[1], &byte, 1, 0) == 1 && byte == j, "packet order");
 
         int value = 1;
         socklen_t length = sizeof(value);
@@ -306,6 +365,42 @@ static void check_packet_pairs(void)
         memcpy(&sender, CMSG_DATA(header), sizeof(sender));
         require(sender.pid == getpid() && sender.uid == getuid() && sender.gid == getgid(), "packet sender");
         require(close(pair[0]) == 0 && close(pair[1]) == 0, "close packet pair");
+    }
+}
+
+static void check_rights_batch(int socket, int sending, int file)
+{
+    enum { Count = 253, First = 128 }; // Linux SCM_MAX_FD
+    char byte = 'B';
+    int numbers[Count];
+    struct iovec vector = {&byte, 1};
+    union { struct cmsghdr alignment; char data[CMSG_SPACE(First * sizeof(int))
+                                                 + CMSG_SPACE((Count - First) * sizeof(int))]; } control = {0};
+    struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+                             .msg_control = control.data, .msg_controllen = sizeof(control.data)};
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    if (sending) {
+        for (int i = 0; i < Count; ++i) numbers[i] = file;
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(First * sizeof(int));
+        memcpy(CMSG_DATA(header), numbers, First * sizeof(int));
+        header = CMSG_NXTHDR(&message, header);
+        require(header != NULL, "second rights header");
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN((Count - First) * sizeof(int));
+        memcpy(CMSG_DATA(header), numbers + First, (Count - First) * sizeof(int));
+        require(sendmsg(socket, &message, 0) == 1, "large rights send");
+        return;
+    }
+    require(recvmsg(socket, &message, MSG_CMSG_CLOEXEC) == 1 && byte == 'B'
+            && header->cmsg_len == CMSG_LEN(sizeof(numbers)) && !(message.msg_flags & MSG_CTRUNC),
+            "large rights receive");
+    memcpy(numbers, CMSG_DATA(header), sizeof(numbers));
+    for (int i = 0; i < Count; ++i) {
+        require(fcntl(numbers[i], F_GETFD) == FD_CLOEXEC, "large rights close-on-exec");
+        require(pread(numbers[i], &byte, 1, 0) == 1 && !close(numbers[i]), "large rights readable");
     }
 }
 
@@ -334,10 +429,11 @@ static void check_named_sockets(int sync, int server, int file)
                 socklen_t source_length = sizeof(source);
                 require(recvfrom(fd, &byte, 1, 0, (struct sockaddr *)&source, &source_length) == 1 && byte == 'Q', "named datagram receive");
                 require(sendto(fd, "AB", 2, 0, (struct sockaddr *)&source, source_length) == 2, "named datagram reply");
-                char large[1024] = {'L'};
+                char large[8192] = {'L'};
                 require(sendto(fd, large, sizeof(large), 0, (struct sockaddr *)&source, source_length) == sizeof(large), "large datagram");
                 require(connect(fd, (struct sockaddr *)&source, source_length) == 0, "connect datagram reply");
                 send_descriptor(fd, file);
+                check_rights_batch(fd, 1, file);
             } else {
                 int accepted = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
                 require(accepted >= 0 && fcntl(accepted, F_GETFD) == FD_CLOEXEC, "accept named socket");
@@ -361,9 +457,10 @@ static void check_named_sockets(int sync, int server, int file)
                     && (ready.events & EPOLLIN), "connected socket readiness");
             require(recv(fd, &byte, 1, MSG_TRUNC) == (types[i] == SOCK_DGRAM ? 2 : 1) && byte == 'A', "named socket reply");
             if (types[i] == SOCK_DGRAM)
-                require(recv(fd, &byte, 1, MSG_TRUNC) == 1024 && byte == 'L', "large datagram truncation");
+                require(recv(fd, &byte, 1, MSG_TRUNC) == 8192 && byte == 'L', "large datagram truncation");
             if (types[i] != SOCK_STREAM)
                 require(close(receive_descriptor(fd)) == 0, "packet socket descriptor transfer");
+            if (types[i] == SOCK_DGRAM) check_rights_batch(fd, 0, file);
         }
         require(close(fd) == 0 && close(ep) == 0, "close named socket");
     }
@@ -753,6 +850,7 @@ int main(int argc, char **argv)
     require(previous[0] == 31 && last[0] == 42 && mprotect(last, 4096, PROT_NONE) == 0
             && mprotect(last, 4096, PROT_READ) == 0 && last[0] == 42
             && munmap(large, large_size) == 0, "preserve and release reservation");
+    check_object_lifetime();
     puts("Hello World! (dynamic musl -> interpreter -> zpoline -> L4Re)");
     puts("PASS: Dynamic musl auxv, relocation, constructors, TLS, shared-library syscall, and fork.");
     return 0;

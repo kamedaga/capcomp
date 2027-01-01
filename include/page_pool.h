@@ -7,7 +7,9 @@ namespace Capcomp::Pool {
 constexpr unsigned Order = 20;
 constexpr unsigned Bytes = 1u << Order;
 constexpr unsigned Count = Bytes / L4_PAGESIZE;
-constexpr unsigned Limit = 16384;
+// フレーム番号の上位 2 bit は CoW と未写像の状態に使う。
+constexpr unsigned Window_order = 30 + L4_PAGESHIFT;
+constexpr unsigned Chunk_range = 1U << (Window_order - Order);
 constexpr long Protocol = 0x414d;
 enum Operation : unsigned long { Account, Open, Clone, Bind, Take, Share, Fetch, Drop };
 struct Mask {

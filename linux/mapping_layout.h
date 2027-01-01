@@ -9,9 +9,6 @@
 #include <string>
 
 namespace Capcomp {
-// SystemServerはサービス起動中に4,096区間を超える。上限は実メモリの割当枠とは独立。
-constexpr size_t Max_mappings = 16384;
-
 struct File_fault_range {
     uintptr_t first;
     uintptr_t last;
@@ -160,11 +157,12 @@ struct Mapping_layout {
         }
         if (n && e.last < spans.size() && adjacent(next.back(), spans[e.last]))
             next.back().size += spans[e.last++].size;
-        size_t needed = spans.size() - (e.last - e.first) + n;
-        if (needed > Max_mappings)
+        size_t retained = spans.size() - (e.last - e.first);
+        if (n > spans.max_size() - retained)
             return false;
+        size_t needed = retained + n;
         if (needed > spans.capacity())
-            spans.reserve(std::min(Max_mappings, std::max(needed, spans.capacity() * 2)));
+            spans.reserve(std::min(spans.max_size(), std::max(needed, spans.capacity() * 2)));
         return true;
     }
 

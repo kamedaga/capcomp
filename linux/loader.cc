@@ -1,3 +1,4 @@
+#include "resources.h"
 #include "guest.h"
 #include "syscalls/identity.h"
 #include "syscalls/random.h"
@@ -214,7 +215,7 @@ long prepare_stack(Address_space &space, Guest_identity const &ids, int argc, ch
     } else {
         stack_size = Stack_size;
         region = std::make_unique<Region>(base, stack_size, PF_R | PF_W);
-        long result = region->try_create(L4Re::Env::env()->mem_alloc(), reserve_address);
+        long result = region->try_create(resource_caps().startup, reserve_address);
         if (result < 0)
             return result;
         data = region->alias;
@@ -297,7 +298,7 @@ long prepare_trampoline(Address_space &space, bool reserve_address)
         return 0;
     }
     auto region = std::make_unique<Region>(0, Page_size, PF_R | PF_X);
-    long result = region->try_create(L4Re::Env::env()->mem_alloc(), reserve_address);
+    long result = region->try_create(resource_caps().startup, reserve_address);
     if (result < 0)
         return result;
     auto code = region->alias;

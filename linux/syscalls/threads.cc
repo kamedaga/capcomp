@@ -24,7 +24,6 @@ constexpr uint64_t Detached = 0x400000;
 constexpr uint64_t Child_tid = 0x1000000;
 constexpr uint64_t Exit_signal_mask = 255;
 constexpr uint64_t Signal_child = 17;
-constexpr size_t Max_workers = 256;
 struct Worker {
     pthread_t native;
     pthread_mutex_t start = PTHREAD_MUTEX_INITIALIZER;
@@ -178,8 +177,6 @@ long validate_clone(Thread_state &parent, Registers const &r)
         return -EFAULT;
     if ((flags & Settls) && r.r8 >= 0x0000800000000000ULL)
         return -EPERM;
-    if (workers.size() >= Max_workers)
-        return -EAGAIN;
     return 0;
 }
 
@@ -191,10 +188,9 @@ long publish_thread(Thread_state &parent, Registers const &r, Worker &worker)
         return -EINTR;
     if (long result = validate_clone(parent, r))
         return result;
-    long error;
-    uint32_t tid = allocate_tid(*parent.process, &error, flags & Thread);
-    if (!tid)
-        return error;
+    long id = allocate_id(*parent.process, flags & Thread ? Id_kind::Thread : Id_kind::Process);
+    if (id < 0) return id;
+    uint32_t tid = id;
     auto process = parent.process;
     std::shared_ptr<Child_task> record;
     if (!(flags & Thread)) {
@@ -203,21 +199,24 @@ long publish_thread(Thread_state &parent, Registers const &r, Worker &worker)
         std::memcpy(process->nice_limit, parent.process->nice_limit, sizeof(process->nice_limit));
         std::memcpy(process->memlock, parent.process->memlock, sizeof(process->memlock));
         process->pid = tid;
-        process->parent_pid = parent.process->pid;
-        process->parent = parent.process;
         process->address_space = parent.process->address_space;
-        process->family = parent.process->family;
+        process->process_index = parent.process->process_index;
         process->signal_actions = flags & Sighand ? parent.process->signal_actions
             : std::make_shared<Signal_actions>(*parent.process->signal_actions);
         record = std::make_shared<Child_task>();
         record->pid = tid;
         record->clone_child = !(flags & Exit_signal_mask);
-        record->ready = true;
-        record->local_process = process;
+        record->phase = Child_task::Running;
+        record->parent = parent.process;
         process->parent_record = record;
-        error = add_process_record(*parent.process, tid, native_pid());
-        if (error < 0)
+        process->signal_endpoint = std::make_shared<Signal_endpoint>();
+        long error = grant_signals(parent, tid, *process->signal_endpoint, false);
+        if (error < 0) {
+            cancel_signals(*parent.process, tid);
+            process->process_index->release_id(tid);
+            retire_process_id(tid);
             return error;
+        }
     }
     worker.thread = std::make_unique<Thread_state>(process, tid);
     auto &thread = *worker.thread;
@@ -240,8 +239,12 @@ long publish_thread(Thread_state &parent, Registers const &r, Worker &worker)
     thread.clear_child_tid = flags & Clear_tid ? r.r10 : 0;
     prepare_child_execution(thread, parent, r, flags);
     register_thread(thread);
-    if (record)
+    if (record) {
         parent.process->children.push_back(record);
+        process->process_index->start(record);
+    } else {
+        process->process_index->add_thread(tid, process->pid);
+    }
     // startの解放前に親子のTIDを公開する。
     if (flags & Parent_tid)
         std::memcpy(reinterpret_cast<void *>(r.rdx), &tid, sizeof(tid));
@@ -314,7 +317,10 @@ void retire_exec_peers(Thread_state &thread)
     // 非leaderによるexecでも、新imageは元のプロセスのPIDをTIDとして開始する。
     if (thread.tid != process.pid) {
         device_thread_exit(thread.tid);
-        if (process.family) process.family->retire_id(thread.tid);
+        if (process.process_index) {
+            process.process_index->drop_thread(thread.tid);
+            retire_process_id(thread.tid);
+        }
         thread.tid = process.pid;
     }
 }
@@ -329,7 +335,10 @@ void exit_thread(Thread_state &thread, int status, bool group)
         stop_group(thread, status);
     thread.exit_status = process.group_exiting ? process.group_status : status;
     thread.phase = Thread_phase::Exited;
-    if (process.family && thread.tid != process.pid) process.family->retire_id(thread.tid);
+    if (process.process_index && thread.tid != process.pid) {
+        process.process_index->drop_thread(thread.tid);
+        retire_process_id(thread.tid);
+    }
     device_thread_exit(thread.tid);
     thread.next_image.reset();
     thread.refresh_id_cache();

@@ -1,3 +1,4 @@
+#include "resources.h"
 #include "guest.h"
 #include "syscalls/execution.h"
 #include <l4/re/env>
@@ -89,7 +90,7 @@ void restore(Address_space &space, std::vector<Guest_mapping> const &detached)
 
 long reserve_bytes(size_t bytes, Reservation &out)
 {
-    auto ledger = L4Re::Env::env()->get_cap<L4::Factory>("linux_commit");
+    auto ledger = resource_caps().commit;
     if (!ledger.is_valid())
         return 0;
     auto token = L4Re::Util::make_unique_cap<L4::Factory>();
@@ -103,15 +104,6 @@ long reserve_bytes(size_t bytes, Reservation &out)
     return rc;
 }
 
-long allocate_dataspace(size_t size, L4::Cap<L4Re::Mem_alloc> memory,
-                        L4Re::Util::Unique_cap<L4Re::Dataspace> &cap, size_t initial = SIZE_MAX)
-{
-    cap = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
-    if (!cap.is_valid())
-        return -L4_ENOMEM;
-    long result = memory->alloc(size, cap.get());
-    return result < 0 ? result : cap->allocate(0, std::min(size, initial));
-}
 }
 
 static long reserve_batch(std::weak_ptr<Commit_charge> &current, size_t unit,
@@ -271,7 +263,6 @@ long Dataspace_pool::take(Memory_backing &backing, L4::Cap<L4Re::Mem_alloc> memo
             long error = allocate_dataspace(slab->size, memory, slab->cap, large ? backing.size : slab->size);
             if ((error == -L4_ENOMEM || error == -L4_ENOSPC) && slab->size > backing.size) {
                 // 小さいquotaで先取り分だけが失敗原因なら、要求量ちょうどの実体へ縮める。
-                slab->cap.reset();
                 slab->size = backing.size;
                 return allocate_dataspace(slab->size, memory, slab->cap);
             }
@@ -314,11 +305,9 @@ bool Memory_backing::try_file_cow(L4::Cap<L4Re::Mem_alloc> memory,
     size_t rounded = (bytes + Page_size - 1) & ~(Page_size - 1);
     if (rounded < Large_file_mapping || !source.is_valid())
         return false;
-    auto dest = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
-    if (!dest.is_valid())
-        return false;
+    Owned_dataspace dest;
     long result = prepare_pages(parallel, [&] {
-        long error = memory->alloc(rounded, dest.get());
+        long error = allocate_dataspace(rounded, memory, dest, 0);
         return error < 0 ? error : dest->copy_in(0, source, offset, bytes);
     });
     // 供給元が別サーバーなどでcopy_inを使えない場合は従来の経路に戻る。
@@ -346,6 +335,7 @@ long Memory_backing::create(size_t bytes, L4::Cap<L4Re::Mem_alloc> memory,
         long rc = reserve_batch(pool->private_charge, Memory_slab::Small_bytes, size, reservation);
         if (rc < 0) return rc;
         local = std::make_unique<Local_pages>(size);
+        if (!local->ids) return -L4_ENOMEM;
         return 0;
     }
     if (private_anon && size > Dataspace_pool::Max_allocation) {
@@ -357,10 +347,7 @@ long Memory_backing::create(size_t bytes, L4::Cap<L4Re::Mem_alloc> memory,
             rc = memory->info(stats);
             if (rc < 0 || stats.quota_used > stats.quota || size > stats.quota - stats.quota_used)
                 return rc < 0 ? rc : -L4_ENOMEM;
-            cap = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
-            if (!cap.is_valid())
-                return -L4_ENOMEM;
-            return memory->alloc(size, cap.get());
+            return allocate_dataspace(size, memory, cap, 0);
         }
     }
     // ITASは同じDataspaceの複数区間に1つのcapを使う。小さなDSOの区間を

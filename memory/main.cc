@@ -6,6 +6,7 @@
 #include <l4/sys/factory>
 #include <algorithm>
 #include <array>
+#include <vector>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -89,15 +90,20 @@ struct Reply {
 
 class Server {
     L4Re::Env const *env = L4Re::Env::env();
-    std::array<std::unique_ptr<Chunk>, Limit> chunks;
+    std::vector<std::unique_ptr<Chunk>> chunks{1};
     std::map<Word, Session> sessions;
     Word serial = Control;
-    unsigned high = 1;
+    unsigned first_free = 1;
+    void release(unsigned id)
+    {
+        chunks[id].reset();
+        first_free = std::min(first_free, id);
+    }
     Unique_cap<L4Re::Mem_alloc> input;
 
     long create(Budget const &budget, Word parent, bool account, Reply &reply)
     {
-        if (sessions.size() >= 4096) return -L4_ENOMEM;
+        if (serial > ~Word(0) - 4) return -L4_ENOMEM;
         auto gate = make_unique_cap<L4::Ipc_gate>();
         Word id = serial += 4;
         if (!gate.is_valid()) return -L4_ENOMEM;
@@ -118,9 +124,9 @@ class Server {
                 ++it;
                 continue;
             }
-            for (unsigned i = 1; i < high; ++i)
+            for (unsigned i = 1; i < chunks.size(); ++i)
                 if (chunks[i] && chunks[i]->holders.erase(it->first) && chunks[i]->holders.empty())
-                    chunks[i].reset();
+                    release(i);
             it = sessions.erase(it);
         }
     }
@@ -150,14 +156,8 @@ class Server {
         if (args[0] == Clone && n == 2)
             return create(args[1] ? current.budget : Budget{}, id, false, reply);
         if (args[0] == Take && n == 1) {
-            unsigned i = 1;
-            while (i < Limit && chunks[i]) ++i;
-            if (i == Limit) {
-                collect(id);
-                i = 1;
-                while (i < Limit && chunks[i]) ++i;
-                if (i == Limit) return -L4_ENOMEM;
-            }
+            if (first_free == Chunk_range) collect(id);
+            if (first_free == Chunk_range) return -L4_ENOMEM;
             auto chunk = std::make_unique<Chunk>();
             long rc = chunk->allocate(current.budget);
             // A child can exit and its parent can fault again before our
@@ -170,12 +170,14 @@ class Server {
             }
             if (rc < 0) return rc;
             for (auto &bits : chunk->holders[id].bits) bits = ~0ULL;
+            auto i = first_free;
+            if (i == chunks.size()) chunks.emplace_back();
             reply.mapping(i, l4_fpage(chunk->base, Order, L4_FPAGE_RW));
             chunks[i] = std::move(chunk);
-            if (high <= i) high = i + 1;
+            while (first_free < chunks.size() && chunks[first_free]) ++first_free;
             return 0;
         }
-        if (n < 2 || args[1] >= Limit || !chunks[args[1]]) return -L4_EINVAL;
+        if (n < 2 || args[1] >= chunks.size() || !chunks[args[1]]) return -L4_EINVAL;
         auto &chunk = *chunks[args[1]];
         auto held = chunk.holders.find(id);
         if (held == chunk.holders.end()) return -L4_EPERM;
@@ -212,7 +214,7 @@ class Server {
         if (held->second.empty()) chunk.holders.erase(held);
         // Never lend holes from a live chunk to a different task. Destruction
         // detaches the root before the allocator may reuse its physical pages.
-        if (chunk.holders.empty()) chunks[args[1]].reset();
+        if (chunk.holders.empty()) release(args[1]);
         return 0;
     }
 

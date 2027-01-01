@@ -58,7 +58,8 @@ struct alignas(16) Execution_context {
     uintptr_t interrupt_return[5]{};
     uintptr_t fault_address = 0;
     uintptr_t fault_error = 0;
-    bool page_fault = false;
+    uint8_t fault_signal = 0;
+    uint8_t fault_trap = 0;
     void *pager = nullptr;
 
     Execution_context() noexcept

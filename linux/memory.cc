@@ -1,7 +1,7 @@
+#include "resources.h"
 #include "guest.h"
 #include <l4/re/env>
 #include <l4/re/mem_alloc>
-#include <l4/re/util/cap_alloc>
 #include <l4/sys/task>
 #include <cstdio>
 #include <cstdlib>
@@ -19,7 +19,7 @@ Region::Region(uintptr_t address, size_t size, unsigned elf_flags)
 
 void Region::create()
 {
-    long result = try_create(L4Re::Env::env()->mem_alloc());
+    long result = try_create(resource_caps().startup);
     if (result < 0)
         fail("Cannot prepare the memory region", result);
 }
@@ -49,28 +49,27 @@ long Region::try_create(L4::Cap<L4Re::Mem_alloc> allocator, bool reserve_address
     long result = reserve_address ? reserve() : 0;
     if (result < 0)
         return result;
-    if (!_dataspace.is_valid()) {
-        _dataspace = L4Re::Util::cap_alloc.alloc<L4Re::Dataspace>();
-        if (!_dataspace.is_valid())
-            return -L4_ENOMEM;
-        result = allocator->alloc(size, _dataspace);
-        if (result < 0)
-            return result;
-        // Dataspaceは遅延確保され得る。quota不足を後のページフォールトでなくここで返す。
-        result = _dataspace->allocate(0, size);
-        if (result < 0)
-            return result;
-    }
+    if (_dataspace.is_valid())
+        return -L4_EBUSY;
+    Owned_dataspace fresh;
+    result = allocate_dataspace(size, allocator, fresh);
+    if (result < 0)
+        return result;
     result = env->rm()->attach(&alias, size,
         L4Re::Rm::F::Search_addr | L4Re::Rm::F::RW | L4Re::Rm::F::No_eager_map,
-        L4::Ipc::make_cap(_dataspace, L4_CAP_FPAGE_RW));
+        L4::Ipc::make_cap(fresh.get(), L4_CAP_FPAGE_RW));
     if (result < 0)
         return result;
     // この版のRm::attachはeager mappingのエラーを返さないため、写像を別途検査する。
-    result = _dataspace->map_region(0, L4Re::Dataspace::F::RW,
+    result = fresh->map_region(0, L4Re::Dataspace::F::RW,
         reinterpret_cast<uintptr_t>(alias), reinterpret_cast<uintptr_t>(alias) + size);
-    if (result < 0)
+    if (result < 0) {
+        if (env->rm()->detach(alias, nullptr) < 0)
+            fail("Cannot roll back region mapping");
+        alias = nullptr;
         return result;
+    }
+    _dataspace = std::move(fresh);
     // ファイルに初期値を持たないBSSと、ページ端の未使用部分まで必ずゼロにする。
     std::memset(alias, 0, size);
     return 0;
@@ -94,7 +93,7 @@ long Region::try_publish()
         // 書き込みaliasを消した後、RXの供給元だけを残してW^Xを守る。
         result = rm->attach(&alias, size,
             L4Re::Rm::F::Search_addr | L4Re::Rm::F::RX | L4Re::Rm::F::No_eager_map,
-            _dataspace);
+            _dataspace.get());
         if (result < 0)
             return result;
         result = _dataspace->map_region(0, L4Re::Dataspace::F::RX,
@@ -131,7 +130,7 @@ long Region::attach_visible(bool lazy)
     l4_addr_t wanted = address;
     auto cap_rights = elf_flags & PF_W ? L4_CAP_FPAGE_RW : L4_CAP_FPAGE_R;
     long result = L4Re::Env::env()->rm()->attach(&wanted, size,
-        flags, L4::Ipc::make_cap(_dataspace, cap_rights), 0);
+        flags, L4::Ipc::make_cap(_dataspace.get(), cap_rights), 0);
     if (result < 0 || wanted != address)
         return result < 0 ? result : -L4_EADDRNOTAVAIL;
     _attached = true;
@@ -151,23 +150,16 @@ Region::~Region()
         rm->detach(address, nullptr);
     if (_reserved)
         rm->free_area(address);
-    if (_dataspace.is_valid())
-        L4Re::Util::cap_alloc.free(_dataspace, L4Re::This_task, L4_FP_ALL_SPACES);
 }
 
-long Region::import(L4::Cap<L4Re::Dataspace> dataspace)
+long Region::import(Owned_dataspace dataspace)
 {
     if (!address || !dataspace.is_valid())
         return -L4_EINVAL;
-    l4_addr_t wanted = address;
-    long result = L4Re::Env::env()->rm()->reserve_area(&wanted, size);
-    if (result < 0 || wanted != address) {
-        if (result >= 0)
-            L4Re::Env::env()->rm()->free_area(wanted);
-        return result < 0 ? result : -L4_EADDRNOTAVAIL;
-    }
-    _reserved = true;
-    _dataspace = dataspace;
+    long result = reserve();
+    if (result < 0)
+        return result;
+    _dataspace = std::move(dataspace);
     return attach_visible(true);
 }
 

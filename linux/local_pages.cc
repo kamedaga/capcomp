@@ -1,3 +1,4 @@
+#include "resources.h"
 #include "guest.h"
 #include "task.h"
 #include "../include/page_pool.h"
@@ -13,11 +14,9 @@ namespace Capcomp {
 namespace {
 using namespace Pool;
 using Word = l4_umword_t;
-constexpr Word Base = 1UL << 40;
-constexpr unsigned Window_order = 34;
-static_assert((1UL << Window_order) == Word(Limit) * Bytes);
+constexpr Word Base = Word(1) << Window_order;
 constexpr uint32_t Shared = 1U << 31, Missing = 1U << 30;
-constexpr uint32_t Frame = Limit * Count - 1;
+constexpr uint32_t Frame = Chunk_range * Count - 1;
 
 struct Spin {
     std::atomic_flag busy = ATOMIC_FLAG_INIT;
@@ -40,6 +39,7 @@ struct View {
 // Invisible to the guest VM layout. Faults pin the view index, then only
 // serialize against another fault on the same stripe or a pool refill.
 struct State {
+    L4Re::Util::Unique_cap<void> owned_session;
     Word gate = L4_INVALID_CAP;
     Word task = 0;
     Spin writer, supply, ku;
@@ -55,13 +55,44 @@ struct State {
         unsigned virgin;
         unsigned used, frozen;
     };
-    Free_pages free_pages[Limit];
-    uint32_t ready[Limit];
-    unsigned runs = 0;
-    // Last verified read-only interval in each imported chunk.
-    std::atomic<unsigned> interval[Limit]{};
-    Mask returned[Limit]{};
-    unsigned low = Limit, high = 0;
+    // 予約するのは仮想領域だけ。各 Task が使用したチャンクのページだけを
+    // 実体化する。フォルト処理内ではヒープの確保も配列の再配置も行わない。
+    struct alignas(128) Chunk {
+        Free_pages pages;
+        std::atomic<unsigned> interval;
+        Mask returned;
+        unsigned previous, next, pending;
+    };
+    Local_dataspace metadata;
+    Chunk *chunks = nullptr;
+    unsigned ready = 0, pending = 0;
+
+    void push(unsigned id)
+    {
+        auto &entry = chunks[id];
+        entry.previous = 0;
+        entry.next = ready;
+        if (ready) chunks[ready].previous = id;
+        ready = id;
+    }
+
+    void remove(unsigned id)
+    {
+        auto &entry = chunks[id];
+        if (entry.previous) chunks[entry.previous].next = entry.next;
+        else ready = entry.next;
+        if (entry.next) chunks[entry.next].previous = entry.previous;
+    }
+
+    Mask &returns(unsigned id)
+    {
+        auto &entry = chunks[id];
+        if (entry.returned.empty()) {
+            entry.pending = pending;
+            pending = id;
+        }
+        return entry.returned;
+    }
     l4_pf_trampoline_t *free = nullptr;
 };
 State *pool;
@@ -133,45 +164,38 @@ long send_mask(l4_utcb_t *u, Operation op, unsigned chunk, Word child, Mask cons
 // private page leaves a chunk, return its remaining holes as a single mask.
 void retire_holes(unsigned id)
 {
-    auto &free = pool->free_pages[id];
+    auto &free = pool->chunks[id].pages;
     if (free.used != free.frozen || free.used == Count) return;
-    auto at = std::find(pool->ready, pool->ready + pool->runs, id);
-    if (at == pool->ready + pool->runs) __builtin_trap();
-    *at = pool->ready[--pool->runs];
-    for (unsigned i = 0; i < 4; ++i) pool->returned[id].bits[i] |= free.bits[i];
-    if (id < pool->low) pool->low = id;
-    if (id >= pool->high) pool->high = id + 1;
+    pool->remove(id);
+    auto &mask = pool->returns(id);
+    for (unsigned i = 0; i < 4; ++i) mask.bits[i] |= free.bits[i];
 }
 
 void release(uint32_t page)
 {
     unsigned id = (page & Frame) / Count;
     if (!(page & Shared)) {
-        auto &free = pool->free_pages[id];
+        auto &free = pool->chunks[id].pages;
         unsigned slot = page % Count;
-        if (free.used == Count) pool->ready[pool->runs++] = id;
+        if (free.used == Count) pool->push(id);
         free.bits[slot / 64] |= 1ULL << (slot % 64);
         --free.used;
         retire_holes(id);
         return;
     }
-    pool->returned[id].set(page % Count);
-    if (id < pool->low) pool->low = id;
-    if (id >= pool->high) pool->high = id + 1;
+    pool->returns(id).set(page % Count);
 }
 
 long flush(l4_utcb_t *u)
 {
-    for (unsigned i = pool->low; i < pool->high; ++i) {
-        auto &mask = pool->returned[i];
-        if (mask.empty()) continue;
+    while (auto i = pool->pending) {
+        auto &mask = pool->chunks[i].returned;
         long rc = send_mask(u, Drop, i, 0, mask);
         if (rc < 0) return rc;
-        pool->interval[i] = 0;
+        pool->chunks[i].interval = 0;
         mask = {};
+        pool->pending = pool->chunks[i].pending;
     }
-    pool->low = Limit;
-    pool->high = 0;
     return 0;
 }
 
@@ -183,16 +207,15 @@ uint32_t fresh_page(l4_utcb_t *u)
     bool zero = false;
     {
         Guard guard(pool->supply);
-        if (pool->runs) {
-            unsigned chunk = pool->ready[pool->runs - 1];
-            auto &free = pool->free_pages[chunk];
+        if (unsigned chunk = pool->ready) {
+            auto &free = pool->chunks[chunk].pages;
             unsigned word = 0;
             while (!free.bits[word]) ++word;
             unsigned slot = word * 64 + __builtin_ctzll(free.bits[word]);
             free.bits[word] &= free.bits[word]-1;
             zero = slot < free.virgin;
             if (!zero) free.virgin = slot + 1;
-            if (++free.used == Count) --pool->runs;
+            if (++free.used == Count) pool->remove(chunk);
             page = chunk * Count + slot;
         }
     }
@@ -212,7 +235,7 @@ uint32_t fresh_page(l4_utcb_t *u)
         long rc = l4_error_u(t, u);
         if (rc >= 0) {
             if (l4_msgtag_words(t) != 1 || l4_msgtag_items(t) != 1 ||
-                !mr[0] || mr[0] >= Limit || ((mr[1] >> 6) & 63) != Order)
+                !mr[0] || mr[0] >= Chunk_range || ((mr[1] >> 6) & 63) != Order)
                 return 0;
             break;
         }
@@ -220,13 +243,13 @@ uint32_t fresh_page(l4_utcb_t *u)
         // A CoW writer may itself be the last holder of an old chunk.
         // Drain deferred returns before reflecting an allocation failure.
         Guard guard(pool->supply);
-        if (pool->low == Limit || flush(u) < 0) return 0;
+        if (!pool->pending || flush(u) < 0) return 0;
     }
     uint32_t first = mr[0] * Count;
     Guard guard(pool->supply);
     unsigned chunk = first / Count;
-    pool->free_pages[chunk] = {{~1ULL,~0ULL,~0ULL,~0ULL},1,1,0};
-    pool->ready[pool->runs++] = chunk;
+    pool->chunks[chunk].pages = {{~1ULL,~0ULL,~0ULL,~0ULL},1,1,0};
+    pool->push(chunk);
     return first;
 }
 
@@ -249,7 +272,7 @@ bool fetch(l4_utcb_t *u, uint32_t &id)
     if (!(id & Missing)) return true;
     unsigned chunk = (id & Frame) / Count;
     unsigned page = id % Count;
-    auto &known = pool->interval[chunk];
+    auto &known = pool->chunks[chunk].interval;
     unsigned span = known.load(std::memory_order_acquire);
     if (page < (span >> 16) || page >= (span & 0xffff)) {
         window(u, alias(chunk * Count), Order);
@@ -288,6 +311,7 @@ int resolve(l4_utcb_t *u, Word fault)
     if ((fault & 4) || !(view.flags & (write ? PF_W : PF_R))) return -1;
     auto &id = view.frames[(va - view.start) / Page_size];
     Guard guard(pool->stripes[(uintptr_t(&id) >> 2) % 256].lock);
+    if (view.owner->touched) view.owner->touch(&id - view.owner->ids);
     if (!fetch(u,id)) return -1;
     if (!id || (write && (id & Shared))) {
         auto fresh = take(u, id);
@@ -409,11 +433,13 @@ void unbind_pager(Execution_context &context)
 void init_page_pool(bool inherited)
 {
     auto env = L4Re::Env::env();
-    auto account = env->get_cap<void>("linux_pool");
+    auto account = resource_caps().pool;
     auto session = env->get_cap<void>("pool_session");
     if (!account.is_valid() && !session.is_valid()) return;
+    L4Re::Util::Unique_cap<void> owned;
     if (!inherited || !session.is_valid()) {
-        session = L4Re::Util::cap_alloc.alloc<void>();
+        owned = L4Re::Util::make_unique_cap<void>();
+        session = owned.get();
         if (!session.is_valid() || open_session(account.cap(), session.cap()) < 0)
             fail("Cannot open memory session");
     } else if (account.is_valid() && send_cap(account.cap(), Bind, session.cap()) < 0)
@@ -422,19 +448,59 @@ void init_page_pool(bool inherited)
     long rc = env->rm()->reserve_area(&base, Word(1) << Window_order);
     if (rc < 0 || base != Base) fail("Cannot reserve local pool", rc);
     pool = new State;
+    rc = pool->metadata.allocate_sparse(sizeof(State::Chunk) * Chunk_range, Page_size,
+                                        resource_caps().startup);
+    if (rc < 0) fail("Cannot reserve pool metadata", rc);
+    pool->chunks = reinterpret_cast<State::Chunk *>(pool->metadata.data);
     pool->task = env->task().cap();
+    pool->owned_session = std::move(owned);
     pool->gate = session.cap();
 }
 
-bool use_page_pool(size_t bytes) { return pool && bytes && bytes <= (1UL << 30); }
-Local_pages::Local_pages(size_t bytes)
-: count(bytes / Page_size), ids(new uint32_t[count]{}) {}
-Local_pages::~Local_pages() { discard(0, count * Page_size); }
+bool use_page_pool(size_t bytes) { return pool && bytes && bytes / Page_size <= UINT32_MAX; }
+
+static constexpr size_t Ids_per_block = Page_size / sizeof(uint32_t);
+
+Local_pages::Local_pages(size_t bytes) : count(bytes / Page_size)
+{
+    size_t length = count * sizeof(uint32_t);
+    if (length <= Pool::Bytes) {
+        small.reset(new uint32_t[count]{});
+        ids = small.get();
+        return;
+    }
+    // 巨大な予約を fork / discard するだけでは未使用のフレーム表を実体化しない。
+    size_t blocks = (count + Ids_per_block - 1) / Ids_per_block;
+    sparse = std::make_unique<Local_dataspace>();
+    if (sparse->allocate_sparse(blocks * Page_size, 0, resource_caps().startup) < 0) return;
+    ids = reinterpret_cast<uint32_t *>(sparse->data);
+    touched.reset(new unsigned char[blocks]{});
+}
+
+Local_pages::~Local_pages()
+{
+    if (ids) discard(0, count * Page_size);
+}
+
+void Local_pages::touch(size_t index)
+{
+    if (touched) __atomic_store_n(&touched[index / Ids_per_block], 1, __ATOMIC_RELEASE);
+}
+
+size_t Local_pages::next_block(size_t index, size_t end) const
+{
+    if (!touched) return index;
+    while (index < end && !__atomic_load_n(&touched[index / Ids_per_block], __ATOMIC_ACQUIRE))
+        index += Ids_per_block - index % Ids_per_block;
+    return std::min(index, end);
+}
 
 bool Local_pages::resident(size_t offset) const
 {
     Read read;
-    const auto &id = ids[offset / Page_size];
+    auto index = offset / Page_size;
+    if (next_block(index, index + 1) != index) return false;
+    const auto &id = ids[index];
     Guard guard(pool->stripes[(uintptr_t(&id) >> 2) % 256].lock);
     return id != 0;
 }
@@ -452,7 +518,7 @@ bool populate_local_pages(Word va, size_t size, unsigned flags)
 long Local_pages::attach(Word va, size_t offset, size_t length, unsigned flags)
 {
     Edit edit;
-    View v{va, va + length, ids.get() + offset / Page_size, this, flags};
+    View v{va, va + length, ids + offset / Page_size, this, flags};
     auto &views = pool->views;
     auto it = std::lower_bound(views.begin(), views.end(), va, [](View a, Word b){return a.start < b;});
     if ((it != views.end() && it->start < v.end) || (it != views.begin() && it[-1].end > va))
@@ -502,14 +568,15 @@ void Local_pages::discard(size_t offset, size_t length)
     Edit edit;
     for (auto v : pool->views) {
         if (v.owner != this) continue;
-        auto first = ids.get() + offset / Page_size;
+        auto first = ids + offset / Page_size;
         auto last = first + length / Page_size;
         auto start = std::max(first, v.frames);
         auto end = std::min(last, v.frames + (v.end - v.start)/Page_size);
         if (start < end && unmap(v.start + (start - v.frames)*Page_size, (end-start)*Page_size) < 0)
             fail("Cannot invalidate discarded pages");
     }
-    for (size_t i = offset / Page_size; i < (offset+length)/Page_size; ++i) {
+    size_t end = (offset + length) / Page_size;
+    for (size_t i = next_block(offset / Page_size, end); i < end; i = next_block(i + 1, end)) {
         if (ids[i]) release(ids[i]);
         ids[i] = 0;
     }
@@ -529,12 +596,14 @@ long Local_pages::copy(void *dst, size_t offset, size_t length)
     return 0;
 }
 
-size_t page_records(Local_pages const &pages, size_t offset, size_t length, char *out)
+size_t page_records(Local_pages const &pages, size_t offset, size_t length, char *out, size_t capacity)
 {
     size_t n = 0;
-    for (size_t i = offset / Page_size; i < (offset + length) / Page_size; ++i) {
+    size_t end = (offset + length) / Page_size;
+    for (size_t i = pages.next_block(offset / Page_size, end); i < end; i = pages.next_block(i + 1, end)) {
         if (!pages.ids[i]) continue;
         if (out) {
+            if (n >= capacity) return SIZE_MAX;
             Page_record r{uint32_t(i), pages.ids[i] & Frame};
             std::memcpy(out + n*sizeof(r), &r, sizeof(r));
         }
@@ -552,6 +621,7 @@ bool import_pages(Local_pages &pages, size_t offset, size_t length, char const *
         if (r.index < offset / Page_size || r.index >= (offset + length) / Page_size ||
             r.index >= pages.count || pages.ids[r.index] || r.frame < Count || r.frame > Frame)
             return false;
+        pages.touch(r.index);
         pages.ids[r.index] = r.frame | Shared | Missing;
     }
     return true;
@@ -590,14 +660,15 @@ long fork_pool(Address_space &space, Native_task &child, bool inherit_account, b
     for (auto const &v : layout.spans) {
         if (!v.backing->local || v.dont_fork) continue;
         auto &pages = *v.backing->local;
-        for (size_t i = v.offset/Page_size; i < (v.offset+v.size)/Page_size; ++i) {
+        size_t end = (v.offset + v.size) / Page_size;
+        for (size_t i = pages.next_block(v.offset / Page_size, end); i < end; i = pages.next_block(i + 1, end)) {
             auto &id = pages.ids[i];
             if (!id) continue;
             masks[(id & Frame)/Count].set(id % Count);
             // Conservative on failure. If a later batch fails, pages which
             // have already lost W must still fault through the CoW path.
             if (!(id & Shared)) {
-                ++pool->free_pages[id/Count].frozen;
+                ++pool->chunks[id/Count].pages.frozen;
                 retire_holes(id/Count);
                 id |= Shared;
             }

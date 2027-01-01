@@ -479,6 +479,18 @@ int wait_changed(timespec const *deadline)
 }
 }
 
+void wait_for_object_retry()
+{
+    timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_nsec += 100000;
+    if (deadline.tv_nsec >= 1000000000) {
+        ++deadline.tv_sec;
+        deadline.tv_nsec -= 1000000000;
+    }
+    wait_state_change_until(deadline);
+}
+
 void wait_state_change()
 {
     wait_changed(nullptr);
@@ -673,9 +685,8 @@ bool needs_control(Thread_state const &thread)
 {
     auto const &process = *thread.process;
     return process.fork_waiting || process.group_exiting || process.stopped
-        || process.pending_signals || thread.pending_signals || thread.execution.page_fault
-        || (process.family && __atomic_load_n(&process.family->control().signal_generation,
-                                              __ATOMIC_ACQUIRE) != process.observed_signal_generation);
+        || process.pending_signals || thread.pending_signals || thread.execution.fault_signal
+        || (process.process_index && process.process_index->events().generation(process.pid) != process.observed_signal_generation);
 }
 
 void check_process(Thread_state &thread)

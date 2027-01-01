@@ -49,7 +49,6 @@ auto display_gate() { return endpoint("linux_scanout"); }
 // 複数のDRM fdで一つのTask専用セッションを使う。fork先は新規のnative環境から始まる。
 L4Re::Util::Unique_cap<L4::Ipc_gate> render;
 L4Re::Util::Unique_cap<L4Re::Dataspace> pool;
-unsigned session = 0;
 
 auto gate()
 {
@@ -109,7 +108,6 @@ long connect_renderer()
         render.reset();
         return result;
     }
-    session = id;
     pool = std::move(ds);
     return 0;
 }
@@ -125,7 +123,7 @@ bool copy_buffers(L4::Cap<L4Re::Dataspace> destination)
 // Filesの排他外でも動くため、割当と返却はこの表のロックで同期する。
 static_assert(Page_size == Page_bytes && Buffer_bytes <= Memory_slab::Large_bytes);
 std::mutex gem_mutex;
-std::array<std::shared_ptr<Memory_slab>, Pool_count> gem_pools;
+std::vector<std::shared_ptr<Memory_slab>> gem_pools(1);
 
 long open_pool(unsigned index)
 {
@@ -161,7 +159,7 @@ void release_pages(unsigned index, size_t offset, size_t size)
 }
 
 struct Gem : Memory_backing {
-    uint32_t handle = 0, width = 0, height = 0;
+    uint32_t resource = 0, handle = 0, width = 0, height = 0;
     // GPU専用の共有画像の寿命は各Taskが持つgate参照で決まる。
     L4Re::Util::Unique_cap<void> token;
     ~Gem()
@@ -221,7 +219,7 @@ struct Drm_file {
 
     long create(Create &c)
     {
-        if (c.handle || c.size > Buffer_bytes || !c.resource.width || !c.resource.height)
+        if (c.handle || c.size > (allocator().is_valid() ? Max_image_bytes : Buffer_bytes) || !c.resource.width || !c.resource.height)
             return -EINVAL;
         if (allocator().is_valid()) {
             auto image = std::make_shared<Gem>();
@@ -233,7 +231,7 @@ struct Drm_file {
             req.size = c.size;
             long id = call(req, L4::Cap<void>(), image->token.get());
             if (id < 0) return id;
-            if (id < Shared_begin || id >= Slots) return -EIO;
+            if (id < Shared_begin || id >= Shared_end) return -EIO;
             image->width = c.resource.width;
             image->height = c.resource.height;
             image->size = c.size;
@@ -249,7 +247,7 @@ struct Drm_file {
         std::lock_guard lock(gem_mutex);
         // 既存の領域の隙間を優先する。連続した空きがなければ別の
         // Dataspace を追加する。従来の固定セッションは先頭領域だけを使う。
-        unsigned limit = render.is_valid() ? Pool_count : 1;
+        unsigned limit = gem_pools.size();
         unsigned index = 0, free_index = limit;
         size_t offset = 0;
         for (; index < limit; ++index) {
@@ -263,7 +261,10 @@ struct Drm_file {
                 free_index = index;
         }
         if (index == limit) {
-            if (free_index == limit) return -ENOMEM;
+            if (free_index == limit) {
+                if (!render.is_valid() || limit == Shared_begin / Pool_pages) return -ENOMEM;
+                gem_pools.emplace_back();
+            }
             index = free_index;
             long result = open_pool(index);
             if (result < 0) return result;
@@ -291,7 +292,7 @@ struct Drm_file {
         gem->slab = slab;
         gem->pool_offset = offset;
         gem->handle = c.handle = req.id;
-        c.id = resource_id(session, req.id);
+        gem->resource = c.id = result;
         handles[c.handle] = gem;
         return 0;
     }
@@ -416,7 +417,7 @@ long drm_ioctl(Thread_state &thread, Registers const &r)
             req.size = gem->size;
             long id = call(req, gem->token.get());
             if (id < 0) return id;
-            if (id < Shared_begin || id >= Slots) return -EIO;
+            if (id < Shared_begin || id >= Shared_end) return -EIO;
             gem->width = l4_utcb_mr()->mr[0];
             gem->height = l4_utcb_mr()->mr[1];
             gem->handle = id;
@@ -433,7 +434,7 @@ long drm_ioctl(Thread_state &thread, Registers const &r)
         // MAP できる領域がなく、Mesa はこの値を見てステージング転送を選ぶ。
         // dma-buf の論理サイズは fstat とインポート時の検証用に保持する。
         p->size = gem->token.is_valid() ? 0 : gem->size;
-        p->id = resource_id(session, p->handle);
+        p->id = gem->token.is_valid() ? gem->handle : gem->resource;
         p->blob = 0;
         return 0;
     }
@@ -510,7 +511,7 @@ long drm_ioctl(Thread_state &thread, Registers const &r)
         if (!drm.display) return -EACCES;
         if (!space.readable(r.rdx, 4)) return -EFAULT;
         uint32_t id = *reinterpret_cast<uint32_t *>(r.rdx);
-        if (id >= Slots || !drm.frames.count(id)) return -ENOENT;
+        if (id >= Shared_end || !drm.frames.count(id)) return -ENOENT;
         if (scanout == drm.frames[id]) return -EBUSY;
         drm.frames.erase(id);
         return 0;
@@ -518,7 +519,7 @@ long drm_ioctl(Thread_state &thread, Registers const &r)
     case 0xa2: { // MODE_SETCRTC
         if (!drm.display) return -EACCES;
         auto crtc = argument<Crtc>(space, r);
-        if (!crtc || crtc->fb >= Slots || !drm.frames.count(crtc->fb) || crtc->id != 1 ||
+        if (!crtc || crtc->fb >= Shared_end || !drm.frames.count(crtc->fb) || crtc->id != 1 ||
             crtc->x || crtc->y || !crtc->valid || crtc->count != 1 ||
             !space.readable(crtc->connectors, 4) ||
             *reinterpret_cast<uint32_t *>(crtc->connectors) != 1) return -EINVAL;
@@ -535,7 +536,7 @@ long drm_ioctl(Thread_state &thread, Registers const &r)
         int32_t *fence = nullptr;
         long status = drm.kms.ioctl(space, r, frame, fence);
         if (status < 0) return status;
-        if (frame >= Slots || (frame && !drm.frames.count(frame))) return -ENOENT;
+        if (frame >= Shared_end || (frame && !drm.frames.count(frame))) return -ENOENT;
         if (status == 1) return 0;
         if (frame) {
             req.op = Op::Display;

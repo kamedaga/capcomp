@@ -10,7 +10,8 @@
 #include <string>
 
 namespace Capcomp {
-constexpr size_t Max_fds = 32768;
+// Linux の既定の fs.nr_open。各プロセスの soft/hard limit は別に管理する。
+constexpr unsigned Nr_open = 1U << 20;
 struct File_object;
 struct Shared_offset;
 
@@ -30,7 +31,7 @@ struct File_description {
     std::unique_ptr<std::pair<std::string, std::string>> bind_mount;
     std::shared_ptr<Shared_offset> shared_offset;
     std::vector<std::weak_ptr<struct Epoll_watch>> epoll_watches;
-    uint32_t pipe_owner = 0;
+    uint64_t pipe_owner = 0;
     uint32_t socket_owner = 0;
     size_t &position();
     uint32_t &status_flags();
@@ -56,13 +57,16 @@ struct Fd_table {
 
     // 上限と確保済みの長さを分け、小さなプロセスに上限分を課さない。
     unsigned limit = 1024;
-    std::vector<Fd_entry> const &entries() const { return slots; }
-    void set_cloexec(unsigned fd, bool enabled) { slots[fd].close_on_exec = enabled; }
+    // 64 個の FD ごとに使用ビットと記述をまとめる。高番号への dup2 で
+    // 空の記述をすべて生成しない。next_open の終端は Nr_open。
+    unsigned next_open(unsigned first = 0) const;
+    Fd_entry const &entry(unsigned fd) const { return pages[fd / Width]->entries[fd % Width]; }
+    void set_cloexec(unsigned fd, bool enabled) { pages[fd / Width]->entries[fd % Width].close_on_exec = enabled; }
     int install(std::shared_ptr<File_description> file, bool cloexec, unsigned first = 0);
     int replace(unsigned fd, std::shared_ptr<File_description> file, bool cloexec);
     int close(unsigned fd);
     void close_on_exec();
-    Fd_token token(unsigned fd) const { return {fd, slots[fd].generation}; }
+    Fd_token token(unsigned fd) const { return {fd, entry(fd).generation}; }
     void close_if_current(Fd_token token);
     // Filesロックを保持したまま番号を選び、受信に成功してからreplaceで公開する。
     bool find_free_fds(unsigned *numbers, size_t count);
@@ -73,22 +77,26 @@ struct Fd_table {
     std::shared_ptr<File_description> share(uint64_t fd) const;
     bool refers_to(unsigned fd, struct File_ops const *ops) const;
 
-    int find_free_fd(unsigned first = 0)
-    {
-        while (first < slots.size() && slots[first].description)
-            ++first;
-        if (first >= limit)
-            return -EMFILE;
-        return first;
-    }
+    int find_free_fd(unsigned first = 0) const;
 
     File_description *get(uint32_t fd) const
     {
-        return fd < slots.size() ? slots[fd].description.get() : nullptr;
+        auto slot = lookup(fd);
+        return slot ? slot->description.get() : nullptr;
     }
 private:
+    static constexpr unsigned Width = 64;
+    struct Page {
+        uint64_t used = 0;
+        Fd_entry entries[Width];
+    };
+    Fd_entry const *lookup(uint64_t fd) const
+    {
+        size_t i = fd / Width;
+        return i < pages.size() && pages[i] ? &pages[i]->entries[fd % Width] : nullptr;
+    }
     mutable Read_mostly_lock mutex;
-    std::vector<Fd_entry> slots = std::vector<Fd_entry>(3);
+    std::vector<std::unique_ptr<Page>> pages;
     uint64_t next_generation = 1;
 };
 }

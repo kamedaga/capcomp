@@ -8,7 +8,6 @@ namespace Capcomp {
 namespace {
 enum Signal_number : unsigned {
     Signal_kill = 9,
-    Signal_segv = 11,
     Signal_child = 17,
     Signal_continue = 18,
     Signal_stop = 19,
@@ -62,8 +61,19 @@ bool ignored_by_default(unsigned signal)
         || signal == Signal_urgent || signal == Signal_window_change;
 }
 
-Child_info signal_info(Process_state const &process, unsigned signal)
+Child_info signal_info(Thread_state const &thread, unsigned signal)
 {
+    auto &process = *thread.process;
+    auto &sources = thread.pending_signals & signal_bit(signal) ? thread.signal_sources : process.signal_sources;
+    auto it = sources.find(signal);
+    if (it != sources.end()) {
+        Child_info info{};
+        info.signo = signal;
+        info.code = it->second.code;
+        info.pid = it->second.pid;
+        info.uid = it->second.uid;
+        return info;
+    }
     if (signal == Signal_child)
         return process.child_info;
     Child_info info{};
@@ -220,8 +230,11 @@ long set_action(Thread_state &thread, Registers const &r)
         if (next.handler == Ignore_handler) {
             uint64_t bit = signal_bit(r.rdi);
             process.pending_signals &= ~bit;
-            for (auto current : process.threads)
+            process.signal_sources.erase(r.rdi);
+            for (auto current : process.threads) {
                 current->pending_signals &= ~bit;
+                current->signal_sources.erase(r.rdi);
+            }
         }
     }
     return 0;
@@ -293,10 +306,14 @@ long suspend_signal(Thread_state &thread, Registers const &r)
 // 同じ番号がThread宛とProcess宛に保留されている場合は一方だけを取り出す。
 void consume_signal(Thread_state &thread, uint64_t bit)
 {
-    if (thread.pending_signals & bit)
+    unsigned signal = __builtin_ctzll(bit) + 1;
+    if (thread.pending_signals & bit) {
         thread.pending_signals &= ~bit;
-    else
+        thread.signal_sources.erase(signal);
+    } else {
         thread.process->pending_signals &= ~bit;
+        thread.process->signal_sources.erase(signal);
+    }
 }
 
 long wait_signal(Thread_state &thread, Registers const &r)
@@ -341,7 +358,7 @@ long wait_signal(Thread_state &thread, Registers const &r)
     }
     auto private_set = thread.pending_signals & set;
     unsigned signal = __builtin_ctzll(private_set ? private_set : process.pending_signals & set) + 1;
-    Child_info info = signal_info(process, signal);
+    Child_info info = signal_info(thread, signal);
     if (r.rsi && !Guest_access(space).store(r.rsi, info))
         return -EFAULT;
     consume_signal(thread, signal_bit(signal));
@@ -375,7 +392,7 @@ void deliver_signal(Thread_state &thread, Registers &r)
     auto &process = *thread.process;
     // 無視するsignalを蓄積して高速経路を止め続けない。mask中の非無視signalは保持する。
     uint64_t pending = process.pending_signals | thread.pending_signals;
-    if (!pending && !thread.execution.page_fault)
+    if (!pending && !thread.execution.fault_signal)
         return;
     while (pending) {
         unsigned signal = __builtin_ctzll(pending) + 1;
@@ -384,16 +401,19 @@ void deliver_signal(Thread_state &thread, Registers &r)
         if (handler == Ignore_handler || (!handler && ignored_by_default(signal))) {
             process.pending_signals &= ~signal_bit(signal);
             thread.pending_signals &= ~signal_bit(signal);
+            process.signal_sources.erase(signal);
+            thread.signal_sources.erase(signal);
         }
     }
     // 同期例外は保留中の別のsignalより先に、faultを起こしたThread自身へ渡す。
-    bool fault = thread.execution.page_fault;
-    thread.execution.page_fault = false;
-    unsigned signal = fault ? Signal_segv : ready_signal(thread);
+    unsigned fault = thread.execution.fault_signal;
+    thread.execution.fault_signal = 0;
+    unsigned signal = fault ? fault : ready_signal(thread);
     if (!signal)
         return;
     uint64_t bit = signal_bit(signal);
     auto action = process.signal_actions->entries[signal];
+    Child_info sender = fault ? Child_info{} : signal_info(thread, signal);
     if (fault) {
         if (action.handler == Ignore_handler || (thread.signal_mask & bit))
             action.handler = 0;
@@ -439,18 +459,35 @@ void deliver_signal(Thread_state &thread, Registers &r)
     if (fault) {
         // Linuxのsiginfo_tではsi_addrと送信者情報が同じunionに入る。
         frame.info.signo = signal;
-        frame.info.code = 1; // SEGV_MAPERR
+        uintptr_t address = 0;
+        switch (execution.fault_trap) {
+        case 0: // FPE_INTDIV
+            frame.info.code = 1;
+            address = original_rip;
+            break;
+        case 6: // ILL_ILLOPN
+            frame.info.code = 2;
+            address = original_rip;
+            break;
+        case 14:
+            frame.info.code = (execution.fault_error & 1) ? 2 : 1; // SEGV_ACCERR / SEGV_MAPERR
+            address = execution.fault_address;
+            break;
+        default: // #BP, #GP
+            frame.info.code = 128; // SI_KERNEL
+            break;
+        }
         std::memcpy(reinterpret_cast<unsigned char *>(&frame.info) + offsetof(Child_info, pid),
-                    &execution.fault_address, sizeof(uintptr_t));
+                    &address, sizeof(address));
     } else {
-        frame.info = signal_info(process, signal);
+        frame.info = sender;
     }
     frame.context.mask[0] = thread.restore_signal_mask ? thread.saved_signal_mask : thread.signal_mask;
     thread.restore_signal_mask = false;
     save_registers(r, frame.context.machine.registers, original_rsp, original_rip);
     if (fault) {
         frame.context.machine.registers[19] = execution.fault_error; // REG_ERR
-        frame.context.machine.registers[20] = 14; // REG_TRAPNO
+        frame.context.machine.registers[20] = execution.fault_trap; // REG_TRAPNO
         frame.context.machine.registers[22] = execution.fault_address; // REG_CR2
     }
     frame.context.machine.fpregs = address + offsetof(Signal_frame, fx);

@@ -22,13 +22,6 @@ void remember(std::shared_ptr<Event_fd> const &event)
     objects.push_back(event);
 }
 
-bool assign_owner(Event_fd &event)
-{
-    // 別々に起動したTaskではPIDが衝突するため、実体内で待機者の番号を発行する。
-    event.event.owner_id = __atomic_add_fetch(&event.counter().next_owner, 1, __ATOMIC_RELAXED);
-    return event.event.owner_id != 0;
-}
-
 long add_counter(Thread_state &thread, Event_fd &event, Io_vector const &vector)
 {
     if (vector.size != sizeof(uint64_t))
@@ -40,13 +33,20 @@ long add_counter(Thread_state &thread, Event_fd &event, Io_vector const &vector)
     if (value == UINT64_MAX)
         return -EINVAL;
     auto &counter = event.counter();
+    unsigned retries = 0;
     for (;;) {
         uint32_t expected = __atomic_load_n(&counter.sequence, __ATOMIC_ACQUIRE);
         uint64_t current = __atomic_load_n(&counter.value, __ATOMIC_ACQUIRE);
         if (current <= Max_counter && value <= Max_counter - current) {
             if (!__atomic_compare_exchange_n(&counter.value, &current, current + value, false,
-                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if (++retries == 32) {
+                    if (thread.process->group_exiting || signal_ready(thread)) return -EINTR;
+                    wait_for_object_retry();
+                    retries = 0;
+                }
                 continue;
+            }
             if (value)
                 event.notify(Ready_read);
             return sizeof(value);
@@ -65,9 +65,10 @@ long read_counter(Thread_state &thread, Event_fd &event, Io_vector const *vector
         return -EINVAL;
     auto &counter = event.counter();
     auto &space = *thread.process->address_space;
+    unsigned retries = 0;
     for (;;) {
         uint32_t expected;
-        bool consumed = false;
+        bool consumed = false, contended = false;
         {
             Guest_access access(space);
             // 待機中のmunmapにも対応し、消費する8 byteだけを検査する。
@@ -82,19 +83,28 @@ long read_counter(Thread_state &thread, Event_fd &event, Io_vector const *vector
             uint64_t current = __atomic_load_n(&counter.value, __ATOMIC_ACQUIRE);
             if (current) {
                 uint64_t value = counter.semaphore_mode ? 1 : current;
-                if (!__atomic_compare_exchange_n(&counter.value, &current, current - value, false,
-                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                    continue;
-                size_t copied = 0;
-                auto source = reinterpret_cast<unsigned char const *>(&value);
-                for (size_t i = 0; i < count && copied < sizeof(value); ++i) {
-                    size_t bytes = std::min<size_t>(sizeof(value) - copied, vectors[i].size);
-                    if (bytes)
-                        std::memcpy(reinterpret_cast<void *>(vectors[i].base), source + copied, bytes);
-                    copied += bytes;
+                contended = !__atomic_compare_exchange_n(&counter.value, &current, current - value, false,
+                                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                if (!contended) {
+                    size_t copied = 0;
+                    auto source = reinterpret_cast<unsigned char const *>(&value);
+                    for (size_t i = 0; i < count && copied < sizeof(value); ++i) {
+                        size_t bytes = std::min<size_t>(sizeof(value) - copied, vectors[i].size);
+                        if (bytes)
+                            std::memcpy(reinterpret_cast<void *>(vectors[i].base), source + copied, bytes);
+                        copied += bytes;
+                    }
+                    consumed = true;
                 }
-                consumed = true;
             }
+        }
+        if (contended) {
+            if (++retries == 32) {
+                if (thread.process->group_exiting || signal_ready(thread)) return -EINTR;
+                wait_for_object_retry();
+                retries = 0;
+            }
+            continue;
         }
         if (consumed) {
             // 飽和で待っていたwriterにも空きができたことを通知する。
@@ -124,7 +134,7 @@ long Event_fd::wait(Thread_state &thread, uint32_t expected)
         return result;
     }
     Files_guard files;
-    return wait_shared_event(thread, event, &counter().sequence, expected);
+    return wait_shared_event(thread, std::shared_ptr<Shared_futex>(shared_from_this(), &event), &counter().sequence, expected);
 }
 
 void Event_fd::notify(uint32_t events)
@@ -134,14 +144,14 @@ void Event_fd::notify(uint32_t events)
     readiness.notify(events);
     if (published.load()) {
         Files_guard files;
-        wake_shared_event(nullptr, event);
+        wake_shared_event(std::shared_ptr<Shared_futex>(shared_from_this(), &event));
     } else if (sleepers.load())
         wake_local_event(&counter().sequence);
 }
 
 long Event_fd::publish()
 {
-    long result = event.prepare(Eventfd_waiters);
+    long result = event.prepare();
     if (result < 0) return result;
     // 公開と待機登録の競合は待機列のロック下で解決する。登録済みの
     // 読み手・書き手は値を再検査してから共有待機表に移る。
@@ -165,11 +175,10 @@ long create_eventfd(Thread_state &thread, Registers const &r)
     long result = event->event.page.allocate(Page_size, memory);
     if (result < 0)
         return result == -L4_EPERM || result == -L4_EACCESS ? -EACCES : -ENOMEM;
-    event->counter() = {Magic, uint32_t(r.rdi), 0, uint32_t(O_RDWR | (flags & O_NONBLOCK)), 0,
+    event->counter() = {Magic, uint32_t(r.rdi), 0, uint32_t(O_RDWR | (flags & O_NONBLOCK)),
                         bool(flags & Efd_semaphore), {}};
     event->readiness.attach(event->counter().readiness);
-    if (!assign_owner(*event))
-        return -EOVERFLOW;
+    event->event.owner_id = event->event.allocate_owner();
     auto file = std::make_shared<File_object>();
     file->kind = File_object::Kind::Eventfd;
     file->eventfd = event;
@@ -211,9 +220,9 @@ long snapshot_eventfd(Event_fd &event, Native_task &child, l4_cap_idx_t &slot)
     if (result < 0)
         return result;
     // 共有状態の直後に通知capを並べ、子で同じ待機表を復元する。
-    for (size_t i = 0; i < Eventfd_waiters; ++i) {
+    for (size_t i = 0; i < Futex_cap_count; ++i) {
         l4_cap_idx_t notification;
-        result = child.add_cap(event.event.semaphores[i].get(), L4_CAP_FPAGE_RWS, &notification);
+        result = child.add_cap(event.event.notifications[i].get(), L4_CAP_FPAGE_RWS, &notification);
         if (result < 0)
             return result;
     }
@@ -222,7 +231,8 @@ long snapshot_eventfd(Event_fd &event, Native_task &child, l4_cap_idx_t &slot)
 }
 
 std::shared_ptr<Event_fd> import_eventfd(L4Re::Util::Unique_cap<L4Re::Dataspace> page,
-                          std::array<L4Re::Util::Unique_cap<L4::Semaphore>, Eventfd_waiters> semaphores, Readiness_caps irqs)
+                          Futex_caps notifications, Shared_directory names,
+                          uint32_t owner)
 {
     for (auto const &entry : objects)
         if (auto event = entry.lock())
@@ -232,13 +242,11 @@ std::shared_ptr<Event_fd> import_eventfd(L4Re::Util::Unique_cap<L4Re::Dataspace>
     event->event.page.cap = std::move(page);
     if (event->event.page.attach(Page_size, L4Re::Rm::F::RW) < 0 || event->counter().magic != Magic)
         return {};
-    event->readiness.restore(event->counter().readiness, std::move(irqs));
-    event->event.slots = Eventfd_waiters;
+    event->readiness.restore(event->counter().readiness, std::move(names));
     event->published.store(true);
-    for (size_t i = 0; i < semaphores.size(); ++i)
-        event->event.semaphores[i] = std::move(semaphores[i]);
-    if (!assign_owner(*event))
-        return {};
+    event->event.notifications = std::move(notifications);
+    event->event.owner_id = owner ? owner : event->event.allocate_owner();
+    if (!event->event.owner_id) return {};
     remember(event);
     return event;
 }

@@ -80,7 +80,9 @@ module sqlite-query.sql
 module sqlite-memory.sql
 module sample.db
 
+# 対話時は UART IRQ に加えてタイマーでも入力を確認する。SMP で次の IRQ を待ち続けない。
 entry capcomp_shell
+kernel fiasco -serial_input -esc -noscreen
 roottask moe rom/capcomp.cfg shell
 module l4re
 module ned
@@ -105,6 +107,7 @@ module exec-code.bin
 module public.txt
 
 entry capcomp_dash
+kernel fiasco -serial_input -esc -noscreen
 roottask moe rom/capcomp.cfg dash
 module l4re
 module ned
@@ -144,3 +147,4 @@ module capcomp-runtime
 module[nostrip] linux-comp.so
 module pool-linux
 module quota-linux
+module fault-linux

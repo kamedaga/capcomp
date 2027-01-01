@@ -4,8 +4,7 @@
 #include "pipe.h"
 
 namespace Capcomp {
-constexpr size_t Memfd_waiters = 8;
-constexpr size_t Memfd_caps = 2 + Memfd_waiters;
+constexpr size_t Memfd_caps = 2 + Futex_cap_count;
 constexpr uint32_t Seal_seal = 1, Seal_shrink = 2, Seal_grow = 4, Seal_write = 8,
                    Seal_future_write = 16, Seal_exec = 32;
 
@@ -16,7 +15,6 @@ struct Memfd_header {
     uint64_t inode;
     uint32_t seals;
     uint32_t published;
-    uint32_t next_owner;
     uint64_t shared_capacity = 0;
     char name[250]{};
 };
@@ -36,6 +34,6 @@ long memfd_seal(File_description &file, uint64_t operation, uint64_t value);
 long restore_memfd_view(File_object &file, std::shared_ptr<Memory_backing> backing);
 std::shared_ptr<Memory_backing> import_memfd(L4Re::Util::Unique_cap<L4Re::Dataspace> data,
                   L4Re::Util::Unique_cap<L4Re::Dataspace> control,
-                  std::array<L4Re::Util::Unique_cap<L4::Semaphore>, Memfd_waiters> semaphores);
+                  Futex_caps notifications, uint32_t owner = 0);
 long shared_rom_backing(File_object &file, L4::Cap<L4Re::Mem_alloc> memory);
 }

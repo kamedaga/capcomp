@@ -10,6 +10,9 @@
 #include <pthread.h>
 #include <errno.h>
 #include <signal.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <sys/epoll.h>
 
 #define CHECK(x) do { if (!(x)) { printf("pool failure at %d errno=%d\n", __LINE__,errno); exit(1); } } while(0)
 enum { Page = 4096, Pages = 16384, Bytes = Pages * Page };
@@ -194,10 +197,124 @@ static void interrupted_child(void)
     CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
 }
 
+// 登録を確認してから書き込む。各 Task の IRQ に通知が届き、親が
+// 読み取るまではすべての監視者から同じデータを参照できる。
+static void many_observers(void)
+{
+    enum { Observers = 8 };
+    pid_t pids[Observers];
+    int data[2], ready[2];
+    CHECK(!pipe(data) && !pipe(ready));
+    for (int i = 0; i < Observers; ++i) {
+        pids[i] = fork();
+        CHECK(pids[i] >= 0);
+        if (pids[i]) continue;
+        close(data[1]);
+        close(ready[0]);
+        int ep = epoll_create1(0);
+        struct epoll_event event = {.events = EPOLLIN, .data.fd = data[0]};
+        CHECK(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, data[0], &event));
+        CHECK(write(ready[1], "r", 1) == 1);
+        CHECK(epoll_wait(ep, &event, 1, 5000) == 1);
+        CHECK((event.events & EPOLLIN) && event.data.fd == data[0]);
+        _exit(0);
+    }
+    close(ready[1]);
+    char ch;
+    for (int i = 0; i < Observers; ++i)
+        CHECK(read(ready[0], &ch, 1) == 1);
+    CHECK(write(data[1], "a", 1) == 1);
+    for (int i = 0; i < Observers; ++i) {
+        int status;
+        CHECK(waitpid(pids[i], &status, 0) == pids[i] && !status);
+    }
+    close(ready[0]);
+    close(data[1]);
+    CHECK(read(data[0], &ch, 1) == 1 && ch == 'a');
+    CHECK(read(data[0], &ch, 1) == 0);
+    close(data[0]);
+    puts("PASS: eight independent Task observers and final pipe EOF");
+}
+
+// 一つの Task で旧プロセス数、ワーカー数、共有 futex 待機数を同時に超える。
+// 別 Task が全員を REQUEUE できるまで待つのでタイミングに依存しない。
+enum { Waiters = 260, Worker_stack = 16384, Wait = 0, Wake = 1, Requeue = 3 };
+
+static int wait_for_peer(void *arg)
+{
+    int *words = arg;
+    long result = syscall(SYS_futex, words, Wait, 0, NULL, NULL, 0);
+    if (result < 0) __atomic_store_n(words + 2, errno, __ATOMIC_RELEASE);
+    return result != 0;
+}
+
+static void many_waiters(void)
+{
+    int *words = mmap(NULL, Page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    CHECK(words != MAP_FAILED);
+    pid_t peer = fork();
+    CHECK(peer >= 0);
+    if (!peer) {
+        unsigned count = 0;
+        while (count < Waiters) {
+            int error = __atomic_load_n(words + 2, __ATOMIC_ACQUIRE);
+            if (error) {
+                printf("shared wait failed errno=%d\n", error);
+                _exit(1);
+            }
+            long moved = syscall(SYS_futex, words, Requeue, 0, Waiters, words + 1, 0);
+            CHECK(moved >= 0);
+            count += moved;
+            sched_yield();
+        }
+        CHECK(syscall(SYS_futex, words + 1, Wake, Waiters, NULL, NULL, 0) == Waiters);
+        _exit(0);
+    }
+    size_t bytes = Waiters * Worker_stack;
+    char *stacks = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(stacks != MAP_FAILED);
+    pid_t children[Waiters];
+    for (int i = 0; i < Waiters; ++i) {
+        children[i] = clone(wait_for_peer, stacks + (i + 1) * Worker_stack, CLONE_VM | SIGCHLD, words);
+        if (children[i] < 0) printf("clone failed at %d errno=%d\n", i, errno);
+        CHECK(children[i] > 0);
+    }
+    int status;
+    CHECK(waitpid(peer, &status, 0) == peer && !status);
+    for (int i = 0; i < Waiters; ++i)
+        CHECK(waitpid(children[i], &status, 0) == children[i] && !status);
+    CHECK(!munmap(stacks, bytes));
+    CHECK(!munmap(words, Page));
+    puts("PASS: 260 live processes and cross-task futex requeue");
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc == 2 && !strcmp(argv[1], "sparse")) {
+        size_t size = 2ULL << 30;
+        volatile unsigned char *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(p != MAP_FAILED);
+        p[0] = 1;
+        p[size - 1] = 2;
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            CHECK(p[0] == 1 && p[size - 1] == 2);
+            p[size - 1] = 3;
+            CHECK(p[size - 1] == 3);
+            _exit(0);
+        }
+        int status;
+        CHECK(waitpid(child, &status, 0) == child && !status && p[size - 1] == 2);
+        CHECK(!munmap((void *)p, size));
+        puts("PASS: sparse 2 GiB pool mapping and fork");
+        return 0;
+    }
     puts("pool start");
+    many_observers();
+    many_waiters();
     for (int i = 0; i < 3; i++) bench();
     for (int i = 0; i < 5; ++i) measure_cow();
     concurrent_faults();

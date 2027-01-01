@@ -1,3 +1,4 @@
+#include "../resources.h"
 #include "lifecycle.h"
 #include "futex.h"
 #include "control.h"
@@ -10,29 +11,54 @@
 #include <cstring>
 
 namespace Capcomp {
-long Shared_futex::prepare(size_t count)
+uint32_t Shared_futex::allocate_owner()
 {
-    if (ready())
-        return 0;
-    if (!count || count > Max_waiters)
-        return -L4_EINVAL;
-    auto factory = L4Re::Env::env()->factory();
-    if (!factory.is_valid())
-        return -L4_EACCESS;
-    decltype(semaphores) created;
-    for (size_t i = 0; i < count; ++i) {
-        auto &semaphore = created[i];
-        semaphore = L4Re::Util::make_unique_cap<L4::Semaphore>();
-        if (!semaphore.is_valid())
-            return -L4_ENOMEM;
-        long result = l4_error(factory->create(semaphore.get()));
-        if (result < 0)
-            return result;
-    }
-    slots = count;
-    semaphores = std::move(created);
-    // forkやFD転送で共有を始めるとき、既存のローカル待機も共有側に登録し直す。
+    auto &next = state().next_owner;
+    uint32_t old = __atomic_load_n(&next, __ATOMIC_RELAXED);
+    do {
+        if (old == UINT32_MAX) return 0;
+    } while (!__atomic_compare_exchange_n(&next, &old, old + 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return old + 1;
+}
+
+long Shared_futex::prepare()
+{
+    if (ready()) return 0;
+    auto factory = resource_caps().kernel;
+    if (!factory.is_valid()) return -EACCES;
+    auto first = L4Re::Util::make_unique_cap<L4::Semaphore>();
+    Shared_directory names;
+    if (!first.is_valid()) return -ENOMEM;
+    long rc = l4_error(factory->create(first.get()));
+    if (rc < 0) return rc;
+    rc = create_directory(names);
+    if (rc < 0) return rc;
+    notifications[0] = L4Re::Util::Unique_cap<void>(first.release());
+    notifications[1] = L4Re::Util::Unique_cap<void>(names.release());
     local.notify();
+    return 0;
+}
+
+long Shared_futex::map_waiters(size_t count, bool create)
+{
+    return count <= 1 ? 0 : pages.ensure(directory(), count - 1, create);
+}
+
+Shared_futex::Waiter &Shared_futex::waiter(size_t slot)
+{
+    return slot ? pages[slot - 1] : state().first;
+}
+
+long Shared_futex::notification(size_t slot, bool create, L4::Cap<L4::Semaphore> &out)
+{
+    if (!slot) {
+        out = first();
+        return 0;
+    }
+    if (signals.size() < slot) signals.resize(slot);
+    auto &cached = signals[slot - 1];
+    if (long error = notification_cap(directory(), slot, create, cached)) return error;
+    out = cached.get();
     return 0;
 }
 
@@ -86,107 +112,74 @@ Shared_key shared_key(Address_space const &space, uintptr_t address, L4::Cap<L4:
     return {};
 }
 
-bool dead_owner(Process_family const *family, uint32_t owner)
-{
-    // pidは別Taskと共有した値なので、bitmapの範囲を越えて参照しない。
-    return owner && owner < Page_size * 8 && family && family->task_dead(owner);
-}
-
-class Shared_lock {
-    Shared_futex::State &state;
+class Shared_lock : public Shared_object_lock<uint32_t> {
 public:
-    Shared_lock(Shared_futex &futex, Process_family const *family) : state(futex.state())
-    {
-        uint32_t pid = futex.owner_id ? futex.owner_id : native_pid();
-        for (unsigned attempts = 0;; ++attempts) {
-            uint32_t owner = 0;
-            if (__atomic_compare_exchange_n(&state.locked, &owner, pid, false,
-                                            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-                break;
-            if (dead_owner(family, owner)
-                && __atomic_compare_exchange_n(&state.locked, &owner, pid, false,
-                                               __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-                break;
-            if (attempts < 128) {
-                asm volatile("pause");
-                continue;
-            }
-            // 別Taskの低優先度threadも実行できるよう、lockを保持せず短く休む。
-            timespec delay{0, 100000};
-            nanosleep(&delay, nullptr);
-        }
-    }
-    ~Shared_lock() { __atomic_store_n(&state.locked, 0, __ATOMIC_RELEASE); }
+    explicit Shared_lock(Shared_futex &futex)
+    : Shared_object_lock(futex.state().locked, futex.owner_id) {}
 };
 
-void reclaim_waiter(Shared_futex::Waiter &waiter, Process_family const *family)
-{
-    auto notifier = __atomic_load_n(&waiter.notifier, __ATOMIC_ACQUIRE);
-    if (dead_owner(family, notifier)) {
-        waiter.awakened = false;
-        __atomic_store_n(&waiter.notifier, 0, __ATOMIC_RELEASE);
-    }
-    if (dead_owner(family, waiter.owner))
-        waiter.owner = 0;
-}
-
-struct Wake_batch {
-    std::array<size_t, Shared_futex::Max_waiters> slots;
-    size_t count = 0;
+struct Shared_wake {
+    Shared_futex::Waiter *waiter;
+    L4::Cap<L4::Semaphore> signal;
 };
+using Wake_batch = std::vector<Shared_wake>;
 
-void shared_wake_locked(Process_family const *family, Shared_futex &futex, size_t offset,
+long shared_wake_locked(Shared_futex &futex, size_t offset,
                         int count, uint32_t bits, Wake_batch &batch)
 {
-    for (size_t slot = 0; slot < futex.slots && batch.count < size_t(count); ++slot) {
-        auto &waiter = futex.state().waiters[slot];
-        reclaim_waiter(waiter, family);
+    auto extent = futex.state().extent;
+    if (long error = futex.map_waiters(extent, false)) return error;
+    for (size_t slot = 0; slot < extent && batch.size() < size_t(count); ++slot) {
+        auto &waiter = futex.waiter(slot);
         if (waiter.owner && !waiter.awakened && waiter.offset == offset && (waiter.bits & bits)) {
-            waiter.awakened = true;
-            __atomic_store_n(&waiter.notifier, futex.owner_id ? futex.owner_id : native_pid(), __ATOMIC_RELEASE);
-            batch.slots[batch.count++] = slot;
+            L4::Cap<L4::Semaphore> signal;
+            if (long error = futex.notification(slot, false, signal)) return error;
+            batch.push_back({&waiter, signal});
         }
     }
+    for (auto const &wake : batch) {
+        wake.waiter->awakened = true;
+        __atomic_store_n(&wake.waiter->notifier, futex.owner_id, __ATOMIC_RELEASE);
+    }
+    return 0;
 }
 
-int send_wakes(Process_family const *family, Shared_futex &futex, Wake_batch const &batch)
+int send_wakes(Shared_futex &futex, Wake_batch const &batch)
 {
     int woken = 0;
-    for (size_t i = 0; i < batch.count; ++i) {
-        size_t slot = batch.slots[i];
-        auto &waiter = futex.state().waiters[slot];
+    for (auto const &wake : batch) {
+        auto &waiter = *wake.waiter;
         // 起床したthreadが直ちに共有lockを取れるよう、通知はlockの外で行う。
         // 通知完了までnotifierを残し、別の待機者への誤通知を防ぐ。
-        if (l4_ipc_error(futex.semaphores[slot]->up(), l4_utcb())) {
-            Shared_lock lock(futex, family);
-            waiter.awakened = false;
+        if (l4_ipc_error(wake.signal->up(), l4_utcb())) {
+            Shared_lock lock(futex);
+            if (lock) waiter.awakened = false;
             __atomic_store_n(&waiter.notifier, 0, __ATOMIC_RELEASE);
         } else {
             ++woken;
             __atomic_store_n(&waiter.notifier, 0, __ATOMIC_RELEASE);
         }
     }
-    return !woken && batch.count ? -EIO : woken;
+    return !woken && !batch.empty() ? -EIO : woken;
 }
 
-int wake_shared_impl(Process_family const *family, Shared_futex &futex, size_t offset, int count, uint32_t bits)
+int wake_shared_impl(Shared_futex &futex, size_t offset, int count, uint32_t bits)
 {
-    if (futex.owner_id)
-        family = nullptr;
     Wake_batch batch;
     {
-        Shared_lock lock(futex, family);
-        shared_wake_locked(family, futex, offset, count, bits, batch);
+        Shared_lock lock(futex);
+        if (!lock) return -EBUSY;
+        if (long error = shared_wake_locked(futex, offset, count, bits, batch)) return error;
     }
-    return send_wakes(family, futex, batch);
+    return send_wakes(futex, batch);
 }
 
-int wake_shared(Thread_state &thread, Shared_key const &key, int count, uint32_t bits)
+int wake_shared(Shared_key const &key, int count, uint32_t bits)
 {
-    return wake_shared_impl(thread.process->family.get(), *key.backing->shared_futex, key.offset, count, bits);
+    return wake_shared_impl(*key.backing->shared_futex, key.offset, count, bits);
 }
 
-long requeue_shared(Thread_state &thread, Registers const &r, Shared_key const &source,
+long requeue_shared(Registers const &r, Shared_key const &source,
                     Shared_key const &destination, bool compare)
 {
     // 待機者が参照している表を変えずに移せる、同一の実体内のrequeueに対応する。
@@ -195,28 +188,28 @@ long requeue_shared(Thread_state &thread, Registers const &r, Shared_key const &
     int wake_count = int32_t(r.rdx), move_count = int32_t(r.r10);
     if (source.offset == destination.offset || wake_count < 0 || move_count < 0)
         return -EINVAL;
-    auto family = source.backing->shared_futex->owner_id ? nullptr : thread.process->family.get();
     Wake_batch batch;
     int moved = 0;
     {
-        Shared_lock lock(*source.backing->shared_futex, family);
+        Shared_lock lock(*source.backing->shared_futex);
+        if (!lock) return -EBUSY;
         if (compare && __atomic_load_n(reinterpret_cast<uint32_t const *>(r.rdi), __ATOMIC_SEQ_CST)
                        != uint32_t(r.r9))
             return -EAGAIN;
-        shared_wake_locked(family, *source.backing->shared_futex, source.offset, wake_count, UINT32_MAX, batch);
+        long error = shared_wake_locked(*source.backing->shared_futex, source.offset, wake_count, UINT32_MAX, batch);
+        if (error < 0) return error;
         auto &futex = *source.backing->shared_futex;
-        for (size_t slot = 0; slot < futex.slots; ++slot) {
-            auto &waiter = futex.state().waiters[slot];
+        for (size_t slot = 0; slot < futex.state().extent; ++slot) {
+            auto &waiter = futex.waiter(slot);
             if (moved == move_count)
                 break;
-            reclaim_waiter(waiter, family);
             if (waiter.owner && !waiter.awakened && waiter.offset == source.offset) {
                 waiter.offset = destination.offset;
                 ++moved;
             }
         }
     }
-    int woken = send_wakes(family, *source.backing->shared_futex, batch);
+    int woken = send_wakes(*source.backing->shared_futex, batch);
     return woken < 0 ? (moved ? moved : woken) : woken + moved;
 }
 
@@ -243,37 +236,41 @@ l4_timeout_t wait_timeout(timespec const &now, timespec const &deadline)
     return l4_timeout(L4_IPC_TIMEOUT_NEVER, l4_timeout_from_us(duration));
 }
 
-long wait_shared(Thread_state &thread, uintptr_t address, Shared_futex &futex, size_t offset,
+long wait_shared(Thread_state &thread, uintptr_t address, std::shared_ptr<Shared_futex> const &shared, size_t offset,
                  uint32_t expected, uint32_t bits, bool timed, timespec const &deadline)
 {
-    auto family = futex.owner_id ? nullptr : thread.process->family.get();
+    auto &futex = *shared;
     size_t slot = 0;
+    L4::Cap<L4::Semaphore> signal;
     {
-        Shared_lock lock(futex, family);
+        Shared_lock lock(futex);
+        if (!lock) return -EBUSY;
         // 別TaskのWAKEとも同じlockで直列化し、照合と登録の間の通知を失わない。
         if (__atomic_load_n(reinterpret_cast<uint32_t const *>(address), __ATOMIC_SEQ_CST) != expected)
             return -EAGAIN;
-        for (; slot < futex.slots; ++slot) {
-            auto &waiter = futex.state().waiters[slot];
-            reclaim_waiter(waiter, family);
-            if (!waiter.owner && !__atomic_load_n(&waiter.notifier, __ATOMIC_ACQUIRE)) {
-                waiter.offset = offset;
-                waiter.bits = bits;
-                waiter.awakened = false;
-                waiter.owner = futex.owner_id ? futex.owner_id : native_pid();
-                break;
-            }
+        auto &extent = futex.state().extent;
+        if (long error = futex.map_waiters(extent, false)) return error;
+        for (; slot < extent; ++slot) {
+            auto &waiter = futex.waiter(slot);
+            if (!waiter.owner && !__atomic_load_n(&waiter.notifier, __ATOMIC_ACQUIRE)) break;
         }
-        if (slot == futex.slots)
-            return -ENOMEM;
+        if (slot == UINT32_MAX) return -EAGAIN;
+        if (long error = futex.map_waiters(slot + 1, true)) return error;
+        if (long error = futex.notification(slot, true, signal)) return error;
+        auto &waiter = futex.waiter(slot);
+        waiter.offset = offset;
+        waiter.bits = bits;
+        waiter.awakened = false;
+        waiter.owner = futex.owner_id;
+        if (slot == extent) ++extent;
     }
 
     // timeoutとの競合で残った通知を除く。新しい通知を消費してもawakenedで判定できる。
     for (unsigned i = 0; i < 3; ++i)
-        if (l4_error(futex.semaphores[slot]->down(L4_IPC_RECV_TIMEOUT_0)) < 0)
+        if (l4_error(signal->down(L4_IPC_RECV_TIMEOUT_0)) < 0)
             break;
-    auto &entry = futex.state().waiters[slot];
-    Local_shared_wait local{thread, futex.semaphores[slot].get()};
+    auto &entry = futex.waiter(slot);
+    Local_shared_wait local{thread, signal};
     local_shared_waits.push_back(&local);
     long result = 0;
     long ipc_error = 0;
@@ -281,7 +278,16 @@ long wait_shared(Thread_state &thread, uintptr_t address, Shared_futex &futex, s
         timespec now;
         clock_gettime(CLOCK_REALTIME, &now);
         {
-            Shared_lock lock(futex, family);
+            Shared_lock lock(futex);
+            if (!lock) {
+                if (thread.process->group_exiting || signal_ready(thread))
+                    result = -EINTR;
+                else if (timed && !before(now, deadline))
+                    result = -ETIMEDOUT;
+                if (result) break;
+                wait_for_object_retry();
+                continue;
+            }
             if (entry.awakened)
                 break;
             if (thread.process->group_exiting || signal_ready(thread))
@@ -300,11 +306,22 @@ long wait_shared(Thread_state &thread, uintptr_t address, Shared_futex &futex, s
         ipc_error = wait_semaphore(thread, local.semaphore, timeout);
     }
     {
-        Shared_lock lock(futex, family);
+        Shared_lock lock(futex);
         // timeoutとWAKEが競合しても、成功と報告された起床を取りこぼさない。
-        if (entry.awakened)
-            result = 0;
-        entry.owner = 0;
+        if (lock) {
+            if (entry.awakened) result = 0;
+            entry.owner = 0;
+        } else {
+            // この slot を再利用可能にするのは回収処理だけ。Task 停止時の回収とも重複できる。
+            auto owner = futex.owner_id;
+            defer_object_work([shared, slot, owner] {
+                Shared_lock retry(*shared);
+                if (!retry) return false;
+                auto &waiter = shared->waiter(slot);
+                if (waiter.owner == owner) waiter.owner = 0;
+                return true;
+            });
+        }
     }
     local_shared_waits.erase(std::remove(local_shared_waits.begin(), local_shared_waits.end(), &local),
                              local_shared_waits.end());
@@ -506,10 +523,11 @@ long wait_native_notification(Thread_state &thread, L4::Cap<L4::Semaphore> semap
     return wait_notification(thread, semaphore, L4_IPC_NEVER);
 }
 
-long wait_shared_event(Thread_state &thread, Shared_futex &futex, uint32_t *sequence, uint32_t expected,
+long wait_shared_event(Thread_state &thread, std::shared_ptr<Shared_futex> const &shared, uint32_t *sequence, uint32_t expected,
                        timespec const *deadline)
 {
     Process_guard guard;
+    auto &futex = *shared;
     if (!futex.ready()) {
         if (thread.process->group_exiting || signal_ready(thread))
             return -EINTR;
@@ -518,16 +536,65 @@ long wait_shared_event(Thread_state &thread, Shared_futex &futex, uint32_t *sequ
             return -EAGAIN;
         return futex.local.wait(thread, deadline) == ETIMEDOUT ? -ETIMEDOUT : 0;
     }
-    return wait_shared(thread, reinterpret_cast<uintptr_t>(sequence), futex, 0,
-                       expected, UINT32_MAX, deadline != nullptr, deadline ? *deadline : timespec{});
+    long result = wait_shared(thread, reinterpret_cast<uintptr_t>(sequence), shared, 0,
+                              expected, UINT32_MAX, deadline != nullptr, deadline ? *deadline : timespec{});
+    if (result != -EBUSY) return result;
+    if (thread.process->group_exiting || signal_ready(thread)) return -EINTR;
+    if (deadline) {
+        timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        if (!before(now, *deadline)) return -ETIMEDOUT;
+    }
+    wait_for_object_retry();
+    return -EAGAIN;
 }
 
-void wake_shared_event(Process_family const *family, Shared_futex &futex)
+// Task を停止してから呼ぶ。別の通知元が up 中のスロットは完了まで再利用しない。
+bool Shared_futex::retire(uint32_t owner)
 {
-    if (futex.ready())
-        wake_shared_impl(futex.owner_id ? nullptr : family, futex, 0, INT_MAX, UINT32_MAX);
-    else
+    uint32_t expected = owner;
+    __atomic_compare_exchange_n(&state().locked, &expected, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    Wake_batch batch;
+    {
+        Shared_lock lock(*this);
+        if (!lock) return false;
+        auto extent = state().extent;
+        if (map_waiters(extent, false) < 0) return false;
+        for (size_t i = 0; i < extent; ++i) {
+            auto &waiter = this->waiter(i);
+            if (waiter.owner == owner) waiter.owner = 0;
+            if (__atomic_load_n(&waiter.notifier, __ATOMIC_ACQUIRE) != owner) continue;
+            if (waiter.owner && waiter.awakened) {
+                // 死亡した通知元に代わって、選択済みの待機者への通知を完了する。
+                L4::Cap<L4::Semaphore> signal;
+                if (notification(i, false, signal) < 0) return false;
+                batch.push_back({&waiter, signal});
+            } else {
+                __atomic_store_n(&waiter.notifier, 0, __ATOMIC_RELEASE);
+            }
+        }
+        for (auto const &wake : batch)
+            __atomic_store_n(&wake.waiter->notifier, owner_id, __ATOMIC_RELEASE);
+    }
+    send_wakes(*this, batch);
+    return true;
+}
+
+void wake_shared_event(std::shared_ptr<Shared_futex> const &shared)
+{
+    auto &futex = *shared;
+    if (!futex.ready()) {
         futex.local.notify();
+        return;
+    }
+    if (futex.wake_pending) return;
+    if (wake_shared_impl(futex, 0, INT_MAX, UINT32_MAX) != -EBUSY) return;
+    futex.wake_pending = true;
+    defer_object_work([shared] {
+        if (wake_shared_impl(*shared, 0, INT_MAX, UINT32_MAX) == -EBUSY) return false;
+        shared->wake_pending = false;
+        return true;
+    });
 }
 
 void notify_futex_interrupts()
@@ -555,7 +622,8 @@ void wake_futex(Thread_state &thread, uintptr_t address)
 {
     auto key = shared_key(*thread.process->address_space, address);
     if (key) {
-        wake_shared(thread, key, INT_MAX, UINT32_MAX);
+        if (wake_shared(key, INT_MAX, UINT32_MAX) == -EBUSY)
+            defer_object_work([key] { return wake_shared(key, INT_MAX, UINT32_MAX) != -EBUSY; });
         return;
     }
     wake(thread.process->address_space.get(), address, INT_MAX, UINT32_MAX);
@@ -653,16 +721,29 @@ long futex_call(Thread_state &thread, Registers const &r)
     case Wake_bitset:
         if (int32_t(r.rdx) < 0)
             return -EINVAL;
-        if (key)
-            return wake_shared(thread, key, int32_t(r.rdx), bits);
+        while (key) {
+            long result = wake_shared(key, int32_t(r.rdx), bits);
+            if (result != -EBUSY) return result;
+            if (thread.process->group_exiting || signal_ready(thread)) return -EINTR;
+            wait_for_object_retry();
+            if (!Guest_access(space).input(r.rdi, 4)) return -EFAULT;
+            key = shared_key(space, r.rdi);
+        }
         return wake(&space, r.rdi, int32_t(r.rdx), bits);
     case Requeue:
     case Compare_requeue: {
         if ((r.r8 & 3) || !Guest_access(space).input(r.r8, 4))
             return r.r8 & 3 ? -EINVAL : -EFAULT;
         auto destination = r.rsi & Private ? Shared_key{} : shared_key(space, r.r8);
-        if (key || destination)
-            return requeue_shared(thread, r, key, destination, operation == Compare_requeue);
+        while (key || destination) {
+            long result = requeue_shared(r, key, destination, operation == Compare_requeue);
+            if (result != -EBUSY) return result;
+            if (thread.process->group_exiting || signal_ready(thread)) return -EINTR;
+            wait_for_object_retry();
+            if (!Guest_access(space).input(r.rdi, 4) || !Guest_access(space).input(r.r8, 4)) return -EFAULT;
+            key = shared_key(space, r.rdi);
+            destination = shared_key(space, r.r8);
+        }
         return requeue(space, r, operation == Compare_requeue);
     }
     case Wait:
@@ -679,8 +760,18 @@ long futex_call(Thread_state &thread, Registers const &r)
         if (error < 0)
             return error;
     }
-    if (key)
-        return wait_shared(thread, r.rdi, *key.backing->shared_futex, key.offset, uint32_t(r.rdx), bits, timed, deadline);
+    while (key) {
+        long result = wait_shared(thread, r.rdi, key.backing->shared_futex, key.offset, uint32_t(r.rdx), bits, timed, deadline);
+        if (result != -EBUSY) return result;
+        if (thread.process->group_exiting || signal_ready(thread)) return -EINTR;
+        timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        if (timed && !before(now, deadline)) return -ETIMEDOUT;
+        wait_for_object_retry();
+        if (!Guest_access(space).input(r.rdi, 4)) return -EFAULT;
+        notification = L4::Cap<L4::Semaphore>();
+        key = shared_key(space, r.rdi, &notification);
+    }
     // 読取り専用の共有領域では、公開元の通知を待ち、呼出し側が値を再確認する。
     if (notification.is_valid()) {
         if (__atomic_load_n(reinterpret_cast<uint32_t const *>(r.rdi), __ATOMIC_ACQUIRE) != uint32_t(r.rdx))

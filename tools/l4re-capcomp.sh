@@ -41,6 +41,8 @@ fi
 cp "$project_dir/tests/l4re/files/"{public,secret}.txt "$work_dir/"
 
 if [[ "$selected_case" == pool ]]; then
+    gcc -nostdlib -static -Wl,-Ttext-segment=0x40000000 \
+        "$project_dir/tests/l4re/fault-linux.S" -o "$work_dir/fault-linux"
     cp "$project_dir/tests/l4re/pool.cfg" "$work_dir/"
     musl-gcc -static -no-pie -O2 -Wall -Wextra -Werror \
         "$project_dir/tests/l4re/quota-linux.c" -o "$work_dir/quota-linux"

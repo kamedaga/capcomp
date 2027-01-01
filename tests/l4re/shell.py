@@ -27,6 +27,8 @@ COMMANDS = (
     ("/bin/cat < secret.txt; printf 'private-input:%s\\n' \"$?\"", "private-input:{redirect_status}"),
     ("echo denied > public.txt; printf 'rom-write:%s\\n' \"$?\"", "rom-write:{redirect_status}"),
     ("echo \"$value\"-after-pipes", "builtin-after-pipes"),
+    ("/bin/busybox setsid /bin/sh -c 'if /bin/true </dev/tty; then echo attached; "
+     "else echo tty-$1; fi' sh detached | /bin/cat", "tty-detached"),
 )
 
 
@@ -69,6 +71,16 @@ def run(command, log, timeout, shell):
         text = until(expected, offset)
         return until("capcomp> ", text.index(expected, offset) + len(expected))
 
+    def stopped_job():
+        # 別 Task の exec 完了と親の停止通知は独立に進む。
+        for _ in range(30):
+            time.sleep(0.1)
+            offset = send("jobs")
+            text = until("capcomp> ", offset)
+            if "Stopped" in text[offset:]:
+                return text
+        raise RuntimeError("The background job did not stop")
+
     def control(line, executable, key):
         offset = send(line)
         until(f"path=/bin/{executable}", offset)
@@ -82,6 +94,28 @@ def run(command, log, timeout, shell):
         for line, expected in COMMANDS:
             text = command(line, expected.format(redirect_status=2 if shell == "dash" else 1))
         require("job control turned off" not in text, "The shell did not enable job control")
+        command("/bin/sh -c 'echo tty-$1 >/dev/tty' sh output", "tty-output")
+        command("/bin/busybox stty size </dev/tty", "24 80")
+        command("read p c s pp g sid tty fg rest </proc/self/stat; echo job-$g-$sid-$tty-$fg", "job-1-1-1281-1")
+        # 子の端末読み取りが SIGTTIN で止まり、fg 後に同じ read が再開する。
+        offset = send("/bin/cat </dev/tty >/tmp/tty-line &")
+        until("path=/bin/cat", offset)
+        stopped_job()
+        offset = send("fg")
+        until("/bin/cat", offset)
+        time.sleep(0.1)
+        offset = send("tty-resumed")
+        until("tty-resumed", offset)
+        process.stdin.write(b"\x04"); process.stdin.flush()
+        until("capcomp> ", len(current))
+        command("/bin/cat /tmp/tty-line", "tty-resumed")
+        # TOSTOP を端末経由で設定すると、別 Task の書き込みも停止対象になる。
+        offset = send("/bin/busybox stty tostop; /bin/sh -c 'echo tty-$1' sh writer &")
+        until("path=/bin/sh", offset)
+        text = stopped_job()
+        require("tty-writer" not in text[offset:], "Background output bypassed TOSTOP")
+        command("fg", "tty-writer")
+        command("/bin/busybox stty -tostop; echo stty-$?", "stty-0")
         control("/bin/sleep 60", "sleep", 3)
         command("printf 'sleep-interrupt:%s\\n' \"$?\"", "sleep-interrupt:130")
         control("/bin/sh -c 'while :; do :; done'", "sh", 3)
@@ -130,7 +164,7 @@ def run(command, log, timeout, shell):
         require(children <= forks, "An exec did not belong to a forked child")
         calls = re.search(r"Process calls: clone=(\d+) wait4=(\d+)", text)
         require(calls and int(calls[1]) >= 3 and int(calls[2]) >= 3, "The shell did not fork and reap its commands")
-        print("PASS: Interactive commands, pipes, EOF, redirection, Ctrl-C, Ctrl-Z, jobs, fg, and bg.")
+        print("PASS: Interactive commands, pipes, EOF, redirection, /dev/tty, SIGTTIN, TOSTOP, Ctrl-C, Ctrl-Z, jobs, fg, and bg.")
     finally:
         selector.close()
         process.terminate()

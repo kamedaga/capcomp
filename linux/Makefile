@@ -6,14 +6,14 @@ ZYDIS_DIR ?= $(CAPCOMP_DIR)/build/zydis
 TARGET = libcapcomp-linux.p.a
 SYSTEMS = amd64-l4f
 SRC_CC = extension.cc device.cc fd_table.cc main.cc ibtpoline.cc state.cc memory.cc \
-         mappings.cc local_pages.cc loader.cc capabilities.cc bootstrap.cc \
+         mappings.cc local_pages.cc loader.cc resources.cc capabilities.cc bootstrap.cc \
          task.cc syscalls/dispatch.cc syscalls/netlink.cc syscalls/drm.cc \
          syscalls/kms.cc syscalls/identity.cc syscalls/seccomp.cc syscalls/control.cc \
          syscalls/files.cc syscalls/archive.cc syscalls/ram_files.cc syscalls/temporary.cc syscalls/proc.cc \
          syscalls/terminal.cc syscalls/mmap.cc syscalls/memfd.cc syscalls/tls.cc \
-         syscalls/futex.cc syscalls/threads.cc syscalls/signals.cc \
+         syscalls/futex.cc syscalls/threads.cc syscalls/signals.cc syscalls/signal_route.cc syscalls/job_control.cc \
          syscalls/fork.cc syscalls/fork_memory.cc syscalls/fork_files.cc \
-         syscalls/exec.cc syscalls/execution.cc syscalls/lifecycle.cc syscalls/wait.cc syscalls/evdev.cc \
+         syscalls/exec.cc syscalls/execution.cc syscalls/lifecycle.cc syscalls/process_index.cc syscalls/process_snapshot.cc syscalls/wait.cc syscalls/evdev.cc \
          syscalls/readiness.cc syscalls/epoll.cc syscalls/eventfd.cc syscalls/timerfd.cc \
          syscalls/pipe.cc syscalls/socket.cc syscalls/socket_namespace.cc syscalls/fd_transfer.cc
 SRC_C = elf_image.c scan.c Decoder.c DecoderData.c SharedData.c Register.c

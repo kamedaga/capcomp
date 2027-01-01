@@ -1,3 +1,4 @@
+#include "../resources.h"
 #include "archive.h"
 #include "../task.h"
 #include <l4/re/env>
@@ -30,7 +31,6 @@ struct Archive_member {
     char name[257];
 };
 
-constexpr size_t Max_shared_members = 4096;
 std::vector<Archive_member> archive_members;
 std::unordered_map<std::string, uint64_t> directory_times;
 L4Re::Util::Unique_cap<L4Re::Dataspace> archive_index;
@@ -127,8 +127,8 @@ l4_cap_idx_t share_archive_index(Native_task &child)
     if (!same_grant(child, "linux_archive"))
         return L4_INVALID_CAP;
     if (!archive_index.is_valid()) {
-        auto memory = L4Re::Env::env()->get_cap<L4Re::Mem_alloc>("linux_memory");
-        if (!memory.is_valid() || archive_members.size() > Max_shared_members)
+        auto memory = resource_caps().guest;
+        if (!memory.is_valid())
             return L4_INVALID_CAP;
         Local_dataspace index;
         size_t bytes = sizeof(Archive_member) * archive_members.size();
@@ -148,7 +148,7 @@ l4_cap_idx_t share_archive_index(Native_task &child)
 
 void inherit_archive_index(l4_cap_idx_t slot)
 {
-    archive_index = L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(slot));
+    archive_index = import_slot<L4Re::Dataspace>(slot);
 }
 
 // 起動モジュール数の上限を越える構成では、追加の通常ファイルをUSTARでまとめて渡す。
@@ -190,7 +190,7 @@ long archive_file(std::string const &name, File_object &file)
         size_t count = 0;
         if (inherited.is_valid() && inherited->info(&stats) >= 0 && stats.size
             && stats.size % sizeof(Archive_member) == 0
-            && stats.size <= Max_shared_members * sizeof(Archive_member)
+            && stats.size / sizeof(Archive_member) <= bytes
             && env->rm()->attach(&shared, stats.size, L4Re::Rm::F::Search_addr | L4Re::Rm::F::R,
                                  L4::Ipc::make_cap(inherited, L4_CAP_FPAGE_R)) >= 0) {
             members = shared.get();
@@ -272,7 +272,7 @@ long archive_file(std::string const &name, File_object &file)
         return -ENOENT;
     auto const &entry = it->second;
     file.modify_time = entry.mtime;
-    auto memory = env->get_cap<L4Re::Mem_alloc>("linux_memory");
+    auto memory = resource_caps().guest;
     if (!memory.is_valid())
         return -EACCES;
     if (entry.compressed) {
@@ -289,12 +289,16 @@ long archive_file(std::string const &name, File_object &file)
         unsigned align = file_alignment(length);
         // 連続領域を確保できなくても、従来のページ単位の割当てで読めるようにする。
         bool contiguous = align > L4_PAGESHIFT
-            && memory->alloc(length, file.dataspace, L4Re::Mem_alloc::Continuous, align) >= 0;
-        if (!contiguous && memory->alloc(length, file.dataspace) < 0)
-            return -ENOMEM;
+            && allocate_into(file.dataspace, memory, length, 0, align) >= 0;
+        if (!contiguous) {
+            if (!file.dataspace.is_valid())
+                file.dataspace = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
+            if (allocate_into(file.dataspace, memory, length, 0) < 0)
+                return -ENOMEM;
+        }
         using F = L4Re::Rm::F;
         if (env->rm()->attach(&output, length, F::Search_addr | F::RW | F::No_eager_map,
-                              L4::Ipc::make_cap(file.dataspace, L4_CAP_FPAGE_RW), 0, align) < 0)
+                              L4::Ipc::make_cap(file.dataspace.get(), L4_CAP_FPAGE_RW), 0, align) < 0)
             return -ENOMEM;
         auto base = reinterpret_cast<uintptr_t>(output.get());
         if (file.dataspace->map_region(0, L4Re::Dataspace::F::RW, base, base + length) < 0)
@@ -307,7 +311,7 @@ long archive_file(std::string const &name, File_object &file)
     }
     if (entry.size > Max_file_bytes)
         return -EFBIG;
-    long result = memory->alloc(entry.size, file.dataspace);
+    long result = allocate_into(file.dataspace, memory, entry.size, 0);
     if (result < 0)
         return -ENOMEM;
     file.size = entry.size;

@@ -1,3 +1,4 @@
+#include "../resources.h"
 #include "memfd.h"
 #include "lifecycle.h"
 #include <l4/re/env>
@@ -67,16 +68,6 @@ long data_cap_writable(L4::Cap<L4Re::Dataspace> cap)
     return result < 0 ? result : !result;
 }
 
-long assign_owner(Memory_backing &backing)
-{
-    // 独立に起動したTaskのLinux PIDは衝突する。memfd内だけで一意な待機者の番号を発行する。
-    uint32_t owner = __atomic_add_fetch(&memfd_header(backing).next_owner, 1, __ATOMIC_RELAXED);
-    if (!owner)
-        return -EOVERFLOW;
-    backing.shared_futex->owner_id = owner;
-    return 0;
-}
-
 long replace_storage(File_object &file, L4::Cap<L4Re::Mem_alloc> memory,
                      size_t bytes, size_t preserve)
 {
@@ -84,10 +75,7 @@ long replace_storage(File_object &file, L4::Cap<L4Re::Mem_alloc> memory,
     // 大きな新規領域ではスーパーページを試し、連続領域が取れなければ通常の割当てに戻す。
     if (!preserve && bytes >= L4_SUPERPAGESIZE) {
         replacement.cap = L4Re::Util::make_unique_cap<L4Re::Dataspace>();
-        if (replacement.cap.is_valid()
-            && memory->alloc(bytes, replacement.cap.get(),
-                             L4Re::Mem_alloc::Continuous, L4_SUPERPAGESHIFT) < 0)
-            replacement.cap.reset();
+        allocate_into(replacement.cap, memory, bytes, 0, L4_SUPERPAGESHIFT);
     }
     if (!replacement.cap.is_valid()) {
         long result = replacement.create(bytes, memory);
@@ -202,7 +190,7 @@ long prepare_ram_transfer(File_object &file, L4::Cap<L4Re::Mem_alloc> memory)
 
 long publish_memfd(Memory_backing &backing)
 {
-    long result = backing.shared_futex->prepare(Memfd_waiters);
+    long result = backing.shared_futex->prepare();
     if (result < 0)
         return result;
     backing.memfd_published = true;
@@ -228,8 +216,7 @@ long make_ram_file(Address_space &space, char const *name, size_t length, uint32
     backing->memfd_capacity = Page_size;
     memfd_header(*backing) = {Magic, 0, (uint64_t(native_pid()) << 32) | next_inode++, seals, 0, 0};
     std::memcpy(memfd_header(*backing).name, name, length);
-    if (assign_owner(*backing) < 0)
-        return -EOVERFLOW;
+    backing->shared_futex->owner_id = backing->shared_futex->allocate_owner();
     file = std::make_shared<File_object>();
     result = restore_memfd_view(*file, backing);
     if (result < 0)
@@ -297,9 +284,10 @@ long transfer_memfd(Thread_state &thread, File_description &description, Io_vect
         return 0;
     if ((description.flags & 3) == (write ? O_RDONLY : O_WRONLY) || (description.flags & Linux_o_path))
         return -EBADF;
+    Position_lock lock(description, &thread);
+    if (!lock) return -EINTR;
     if (write && !memfd_writable(backing))
         return -EPERM;
-    Position_lock lock(description);
     auto &offset = position ? *position : description.position();
     size_t file_size = memfd_size(backing);
     size_t start = write && (__atomic_load_n(&description.status_flags(), __ATOMIC_RELAXED) & O_APPEND)
@@ -368,7 +356,7 @@ long restore_memfd_view(File_object &file, std::shared_ptr<Memory_backing> backi
 
 std::shared_ptr<Memory_backing> import_memfd(L4Re::Util::Unique_cap<L4Re::Dataspace> data,
                   L4Re::Util::Unique_cap<L4Re::Dataspace> control,
-                  std::array<L4Re::Util::Unique_cap<L4::Semaphore>, Memfd_waiters> semaphores)
+                  Futex_caps notifications, uint32_t owner)
 {
     long writable = data_cap_writable(data.get());
     if (writable < 0)
@@ -406,11 +394,9 @@ std::shared_ptr<Memory_backing> import_memfd(L4Re::Util::Unique_cap<L4Re::Datasp
     }
     backing->size = rounded(size);
     backing->memfd_published = true;
-    futex.slots = Memfd_waiters;
-    for (size_t i = 0; i < semaphores.size(); ++i)
-        futex.semaphores[i] = std::move(semaphores[i]);
-    if (assign_owner(*backing) < 0)
-        return {};
+    futex.notifications = std::move(notifications);
+    futex.owner_id = owner ? owner : futex.allocate_owner();
+    if (!futex.owner_id) return {};
     register_backing(backing);
     return backing;
 }
@@ -435,7 +421,7 @@ long shared_rom_backing(File_object &file, L4::Cap<L4Re::Mem_alloc> memory)
             if (!cap.is_valid())
                 return -L4_ENOMEM;
             auto task = L4Re::Env::env()->task();
-            long result = l4_error(task->map(task, file.dataspace.fpage(L4_CAP_FPAGE_R), cap.get().snd_base()));
+            long result = l4_error(task->map(task, file.dataspace.get().fpage(L4_CAP_FPAGE_R), cap.get().snd_base()));
             if (result < 0)
                 return result;
             backing->cap = std::move(cap);

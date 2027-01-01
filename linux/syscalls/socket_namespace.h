@@ -24,8 +24,8 @@ struct Unix_service {
 // 実際に転送する範囲だけをリングの公開・消費直前に処理する。
 struct Stream_protocol {
     virtual ~Stream_protocol() = default;
-    virtual long send(Socket_pair::Ring const &, size_t) = 0;
-    virtual long receive(Socket_pair::Ring const &, size_t) = 0;
+    virtual long send(Socket_pair::Ring const &, unsigned char const *, size_t) = 0;
+    virtual long receive(Socket_pair::Ring const &, unsigned char const *, size_t) = 0;
 };
 
 struct Unix_socket {
@@ -49,7 +49,6 @@ struct Unix_socket {
     L4::Cap<L4Re::Namespace> names;
     L4Re::Util::Unique_cap<L4::Ipc_gate> gate;
     std::shared_ptr<L4Re::Util::Unique_cap<L4::Ipc_gate>> destination;
-    std::shared_ptr<Process_family> family;
     size_t backlog = 0;
     bool listening = false, connecting = false;
     uint32_t peer_pid = 0, peer_uid = 0, peer_gid = 0;
@@ -61,12 +60,15 @@ struct Unix_socket {
     std::deque<Pending> pending;
     std::deque<Datagram> datagrams;
     size_t queued_bytes = 0;
+    uint32_t send_buffer = Socket_pair::Default_buffer;
+    uint32_t receive_buffer = Socket_pair::Default_buffer;
     Readiness_source readiness;
 };
 
 constexpr long Connect_protocol = 0x5a51;
 constexpr long Datagram_protocol = 0x5a52;
 constexpr long Socket_type_protocol = 0x5a53;
+long receive_datagram(uint64_t id, std::vector<l4_umword_t> const &words, Transfer_caps &caps);
 long named_socket_ipc(uint64_t id, l4_msgtag_t tag, l4_umword_t const *words, Transfer_caps &caps,
                       L4::Cap<L4::Ipc_gate> &reply);
 long read_unix_address(Address_space const &space, uintptr_t pointer, size_t length, Unix_address &address);

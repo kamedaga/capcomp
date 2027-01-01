@@ -1,4 +1,6 @@
+#include "../resources.h"
 #include "fork_snapshot.h"
+#include <map>
 #include "eventfd.h"
 #include "memfd.h"
 #include "pipe.h"
@@ -8,14 +10,15 @@
 #include <cstring>
 
 namespace Capcomp {
-long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapshot, Copied_backings &copied)
+long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapshot, Copied_backings &copied,
+                L4::Cap<L4Re::Mem_alloc> memory)
 {
-    auto &process = *thread.process;
     size_t index = 0;
-    for (unsigned fd = 0; fd < thread.files->entries().size(); ++fd) {
-        auto const &entry = thread.files->entries()[fd];
-        if (!entry.description)
-            continue;
+    std::map<File_description const *, unsigned> aliases;
+    auto &files = *thread.files;
+    for (unsigned fd = files.next_open(); fd < Nr_open; fd = files.next_open(fd + 1)) {
+        if (index == snapshot.fd_count) return -EAGAIN;
+        auto const &entry = files.entry(fd);
         // 親のcloseで派生capを取り消さないよう、子の終了までは供給元を保持する。
         child.inherited_files.push_back({entry.description->object, entry.description->shared_offset});
         auto &description = *entry.description;
@@ -29,11 +32,8 @@ long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapsho
         record.size = file.size;
         record.inode = file.inode;
         record.flags = __atomic_load_n(&description.status_flags(), __ATOMIC_RELAXED);
-        for (auto previous = snapshot.files(); previous != &record; ++previous)
-            if (thread.files->get(previous->fd) == &description) {
-                record.alias = previous->fd;
-                break;
-            }
+        auto [first, inserted] = aliases.emplace(&description, fd);
+        if (!inserted) record.alias = first->second;
         // CLOEXECはfdごとの指定なので、dupした別名も個別に確認する。
         // 親の接続を子に渡さず、execまではfd番号だけを予約する。
         if (file.unix_socket && file.unix_socket->detach_on_fork) {
@@ -44,7 +44,7 @@ long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapsho
             File_cap transfer{};
             long error = file.ops->fork_cap(record.flags, transfer);
             if (error == -EOPNOTSUPP) {
-                error = file.ops->delegate(description, process.family->memory.cap());
+                error = file.ops->delegate(description, memory.cap());
                 if (!error) {
                     auto &grant = file.ops->delegation;
                     record.file_protocol = grant.protocol;
@@ -84,6 +84,10 @@ long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapsho
         if (file.timer || file.kind == File_object::Kind::Epoll)
             return -EOPNOTSUPP;
         if (file.eventfd) {
+            auto futex = std::shared_ptr<Shared_futex>(file.eventfd, &file.eventfd->event);
+            record.event_owner = futex->allocate_owner();
+            if (!record.event_owner) return -EOVERFLOW;
+            child.resources->futexes.push_back({futex, record.event_owner});
             long result = snapshot_eventfd(*file.eventfd, child, record.object);
             if (result < 0)
                 return result;
@@ -121,6 +125,8 @@ long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapsho
             std::memcpy(out.peer, endpoint->peer.bytes.data(), out.peer_size);
             out.peer_pid = endpoint->peer_pid;
             out.passcred = endpoint->passcred;
+            out.send_buffer = endpoint->send_buffer;
+            out.receive_buffer = endpoint->receive_buffer;
             out.send_timeout = endpoint->send_timeout_us;
             out.receive_timeout = endpoint->receive_timeout_us;
             if (!file.socket) {
@@ -138,6 +144,7 @@ long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapsho
                     break;
                 }
             if (!record.socket.id) {
+                child.resources->sockets.push_back({file.socket, file.socket->child_owner(child.pid)});
                 long result = snapshot_socket(*file.socket, child, record.socket);
                 if (result < 0)
                     return result;
@@ -147,9 +154,9 @@ long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapsho
                 return result;
         } else if (file.pipe)
             cap = file.pipe->page.cap.get();
-        else if (!file.temporary && file.kind != File_object::Kind::Memfd)
+        else if (!file.terminal && !file.temporary && file.kind != File_object::Kind::Memfd)
             cap = file.kind == File_object::Kind::Regular
-                ? L4::Cap<void>(file.dataspace) : L4::Cap<void>(file.console);
+                ? L4::Cap<void>(file.dataspace.get()) : L4::Cap<void>(file.console);
         // 出力権限なしの開いたfdも引き継ぐ。無効capをマップしてEBADFへ変えてはいけない。
         record.object = L4_INVALID_CAP;
         if (cap.is_valid()) {
@@ -164,13 +171,13 @@ long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapsho
             long result = export_readiness(file.pipe->readiness, child, first);
             if (result < 0)
                 return result;
-            result = file.pipe->retain(child.pid, file.kind == File_object::Kind::Pipe_write);
-            if (result < 0)
-                return result;
+            result = file.pipe->reserve(file.kind == File_object::Kind::Pipe_write, record.pipe_owner);
+            if (result < 0) return result;
+            child.resources->track_pipe(file.pipe, record.pipe_owner);
         }
         if (!description.shared_offset) {
             auto shared = std::make_shared<Shared_offset>();
-            long result = shared->page.allocate(Page_size, process.family->memory);
+            long result = shared->page.allocate(Page_size, memory);
             if (result < 0)
                 return result;
             shared->value().offset = description.offset;
@@ -182,16 +189,19 @@ long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapsho
         if (result < 0)
             return result;
     }
+    if (index != snapshot.fd_count) return -EAGAIN;
     auto const &fs = *thread.filesystem;
     if (fs.root->file_names.size() + 2 * fs.binds.size() > snapshot.name_count)
         return -ENOMEM;
     snapshot.private_mounts = fs.private_mounts;
     snapshot.bind_count = fs.binds.size();
     // inode番号を変えないよう、マウント対はファイル名の後ろに置く。
-    size_t index_name = 0;
+    size_t index_name = 0, cursor = 0;
     auto append = [&](std::string const &name) {
-        if (index_name >= snapshot.name_count || name.size() >= sizeof(Fork_snapshot::Name)) return false;
-        std::memcpy(snapshot.names()[index_name++], name.c_str(), name.size() + 1);
+        if (index_name >= snapshot.name_count || name.size() >= snapshot.name_bytes - cursor) return false;
+        snapshot.offsets()[index_name++] = cursor;
+        std::memcpy(snapshot.strings() + cursor, name.c_str(), name.size() + 1);
+        cursor += name.size() + 1;
         return true;
     };
     for (auto const &name : fs.root->file_names)
@@ -211,7 +221,7 @@ long copy_files(Thread_state &thread, Native_task &child, Fork_snapshot &snapsho
         for (auto const &name : dir.directory_entries)
             if (!append(name)) return -ENAMETOOLONG;
     }
-    if (index_name != snapshot.name_count) return -ENOMEM;
+    if (index_name != snapshot.name_count || cursor != snapshot.name_bytes) return -ENOMEM;
     return 0;
 }
 
@@ -219,11 +229,12 @@ void restore_files(Process_state &process, Fork_snapshot const &snapshot, Restor
 {
     auto env = L4Re::Env::env();
     long result;
-    process.files->limit = snapshot.fd_limit;
+    // soft limit を下げる前に開いた高番号の FD も継承させる。
+    process.files->limit = Nr_open;
     for (size_t i = 0; i < snapshot.fd_count; ++i) {
         auto const &record = snapshot.files()[i];
         unsigned fd = record.fd;
-        if (fd >= snapshot.fd_limit || (i && fd <= snapshot.files()[i - 1].fd))
+        if (fd >= Nr_open || (i && fd <= snapshot.files()[i - 1].fd))
             fail("Invalid inherited fd number");
         if (record.alias >= 0) {
             if (size_t(record.alias) >= fd || !process.files->get(record.alias))
@@ -241,11 +252,11 @@ void restore_files(Process_state &process, Fork_snapshot const &snapshot, Restor
         description->object = file;
         description->flags = record.flags;
         if (record.file_protocol) {
-            L4Re::Util::Unique_cap<void> token{L4::Cap<void>(record.object)};
+            auto token = import_slot<void>(record.object);
             if (receive_file(record.file_protocol, *description, token.get().cap(), snapshot.pid) < 0)
                 fail("Cannot restore delegated file");
         } else if (record.kind == File_object::Kind::External) {
-            file->ops = restore_file(record.module, record.object);
+            file->ops = restore_file(record.module, import_slot<void>(record.object));
             if (!file->ops) fail("Cannot restore module file");
             process.files->replace(fd, std::move(description), record.close_on_exec);
             continue;
@@ -261,6 +272,8 @@ void restore_files(Process_state &process, Fork_snapshot const &snapshot, Restor
             endpoint->peer.bytes.assign(in.peer, in.peer_size);
             endpoint->peer_pid = in.peer_pid;
             endpoint->passcred = in.passcred;
+            endpoint->send_buffer = in.send_buffer;
+            endpoint->receive_buffer = in.receive_buffer;
             endpoint->send_timeout_us = in.send_timeout;
             endpoint->receive_timeout_us = in.receive_timeout;
             file->unix_socket = std::move(endpoint);
@@ -274,13 +287,11 @@ void restore_files(Process_state &process, Fork_snapshot const &snapshot, Restor
             continue;
         }
         if (record.kind == File_object::Kind::Eventfd) {
-            std::array<L4Re::Util::Unique_cap<L4::Semaphore>, Eventfd_waiters> semaphores;
-            for (size_t i = 0; i < semaphores.size(); ++i)
-                semaphores[i] = L4Re::Util::Unique_cap<L4::Semaphore>(
-                    L4::Cap<L4::Semaphore>(record.object + (i + 1) * L4_CAP_OFFSET));
-            file->eventfd = import_eventfd(L4Re::Util::Unique_cap<L4Re::Dataspace>(
-                L4::Cap<L4Re::Dataspace>(record.object)), std::move(semaphores),
-                import_readiness(record.object + (1 + Eventfd_waiters) * L4_CAP_OFFSET));
+            Futex_caps notifications;
+            for (size_t i = 0; i < notifications.size(); ++i)
+                notifications[i] = import_slot<void>(record.object + (i + 1) * L4_CAP_OFFSET);
+            file->eventfd = import_eventfd(import_slot<L4Re::Dataspace>(record.object), std::move(notifications),
+                import_readiness(record.object + (1 + Futex_cap_count) * L4_CAP_OFFSET), record.event_owner);
             if (!file->eventfd)
                 fail("Cannot restore eventfd");
             // eventfdのstatus flagも共有ページに置くため、別のoffset実体は要らない。
@@ -289,60 +300,61 @@ void restore_files(Process_state &process, Fork_snapshot const &snapshot, Restor
         }
         if (record.kind == File_object::Kind::Directory) {
             if (record.directory < snapshot.name_count - snapshot.directory_names ||
-                size_t(record.directory) + record.entries >= snapshot.name_count)
+                record.directory >= snapshot.name_count || record.entries >= snapshot.name_count - record.directory)
                 fail("Invalid directory names");
-            auto names = snapshot.names() + record.directory;
-            file->path = names[0];
+            file->path = snapshot.name(record.directory);
             if (record.module != ~0u && !record.file_protocol) {
-                file->ops = restore_file(record.module, record.object, &file->path);
+                file->ops = restore_file(record.module, {}, &file->path);
                 if (!file->ops) fail("Cannot restore module directory");
             }
             file->entry_type = record.entry_type;
-            for (unsigned j = 0; j < record.entries; ++j)
-                file->directory_entries.emplace_back(names[j + 1]);
+            for (size_t j = 0; j < record.entries; ++j)
+                file->directory_entries.emplace_back(snapshot.name(record.directory + j + 1));
         } else if (record.file_protocol) {
             // The module has restored the file. Attach its shared position below.
         } else if (record.kind == File_object::Kind::Console || record.kind == File_object::Kind::Input)
-            file->console = L4::Cap<L4::Vcon>(record.object);
+            file->own_console(import_slot<L4::Vcon>(record.object));
         else if (record.kind == File_object::Kind::Pipe_read || record.kind == File_object::Kind::Pipe_write) {
             file->pipe = std::make_shared<Shared_pipe>();
-            file->pipe->family = process.family;
-            file->pipe->page.cap = L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(record.object));
-            if (file->pipe->page.attach(Shared_pipe::Bytes, L4Re::Rm::F::RW) < 0)
+            file->pipe->page.cap = import_slot<L4Re::Dataspace>(record.object);
+            if (file->pipe->page.attach_records() < 0)
                 fail("Cannot restore a pipe");
             file->pipe->readiness.restore(file->pipe->state().readiness, import_readiness(record.object + L4_CAP_OFFSET));
             // 親が起動前に予約した端点を引き取る。ここで再加算すると最後のcloseでEOFにならない。
-            description->pipe_owner = snapshot.pid;
+            if (!file->pipe->active(record.pipe_owner)) fail("Missing inherited pipe endpoint");
+            description->pipe_owner = record.pipe_owner;
         } else if (record.kind == File_object::Kind::Memfd) {
             if (record.backing >= backings.size() || !backings[record.backing]->memfd
                 || restore_memfd_view(*file, backings[record.backing]) < 0)
                 fail("Cannot restore memfd descriptor");
         } else if (record.kind == File_object::Kind::Socket) {
-            file->socket = restore_socket(process, record.socket);
+            file->socket = restore_socket(record.socket, snapshot.pid);
             file->socket_side = record.socket_side;
             description->socket_owner = record.socket.owner_id ? record.socket.owner_id : snapshot.pid;
         } else if (record.kind == File_object::Kind::Temporary) {
             file->temporary = process.filesystem->temporary;
-            if (!file->temporary || record.inode >= Temporary_storage::Count)
+            if (!file->temporary || record.inode >= file->temporary->capacity())
                 fail("Invalid temporary file index");
             file->temporary_index = record.inode;
         } else {
-            file->dataspace = L4::Cap<L4Re::Dataspace>(record.object);
+            file->dataspace = import_slot<L4Re::Dataspace>(record.object);
             if (file->size) {
                 size_t size = (file->size + Page_size - 1) & ~(Page_size - 1);
                 // 直後の close/exec で破棄される FD もある。読取り時に RM が必要なページだけを写像する。
                 result = env->rm()->attach(&file->data, size,
                                            L4Re::Rm::F::R | L4Re::Rm::F::Search_addr | L4Re::Rm::F::No_eager_map,
-                                           file->dataspace);
+                                           file->dataspace.get());
                 if (result < 0)
                     fail("Cannot restore an inherited file", result);
             }
         }
         description->shared_offset = std::make_shared<Shared_offset>();
-        description->shared_offset->page.cap = L4Re::Util::Unique_cap<L4Re::Dataspace>(L4::Cap<L4Re::Dataspace>(record.position));
+        description->shared_offset->page.cap = import_slot<L4Re::Dataspace>(record.position);
         if (description->shared_offset->page.attach(Page_size, L4Re::Rm::F::RW) < 0)
             fail("Cannot restore shared fd state");
         process.files->replace(fd, std::move(description), record.close_on_exec);
     }
+    process.files->limit = snapshot.fd_limit;
+    process.nofile_hard = snapshot.fd_hard;
 }
 }
